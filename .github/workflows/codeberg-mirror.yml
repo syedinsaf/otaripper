@@ -1,0 +1,65 @@
+name: Mirror to Codeberg
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: git-mirror-codeberg
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: Sync to Codeberg
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure SSH
+        env:
+          CODEBERG_SSH_KEY: ${{ secrets.CODEBERG_SSH_KEY }}
+        run: |
+          if [ -z "$CODEBERG_SSH_KEY" ]; then
+            echo "::error::Secret CODEBERG_SSH_KEY is not set or empty. Please add it in GitHub Repository Secrets."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          # Automatically scan and populate Codeberg's SSH host keys
+          ssh-keyscan -t ed25519,ecdsa,rsa codeberg.org >> ~/.ssh/known_hosts 2>/dev/null
+          chmod 644 ~/.ssh/known_hosts
+
+          # Install the Codeberg deploy private key
+          echo "$CODEBERG_SSH_KEY" > ~/.ssh/codeberg_deploy_key
+          chmod 600 ~/.ssh/codeberg_deploy_key
+
+      - name: Mirror repository to Codeberg
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+
+          # Force Git to use only the Codeberg deploy key for SSH
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/codeberg_deploy_key -o IdentitiesOnly=yes"
+
+          # 1. Clone a full bare mirror from GitHub using GITHUB_TOKEN
+          git clone --mirror "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git" mirror.git
+
+          cd mirror.git
+
+          # 2. Add Codeberg target remote
+          git remote add codeberg "git@codeberg.org:syedinsaf/otaripper.git"
+
+          # 3. Synchronize all branches and tags with force and prune
+          # Explicit refspecs prevent touching or deleting Codeberg internal refs (e.g. refs/pull/*)
+          git push --prune --force codeberg "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
+
+      - name: Clean up credentials
+        if: always()
+        run: |
+          rm -f ~/.ssh/codeberg_deploy_key
+          rm -rf mirror.git
