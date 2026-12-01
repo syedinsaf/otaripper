@@ -131,7 +131,16 @@ fn json_filename(device_model: &str, update_label: &str, arb: u32, input: &Path)
     let upd = update_label.trim_matches(|c| c == '/' || c == '\\' || c == ' ' || c == '\t');
 
     if !dev.is_empty() || !upd.is_empty() {
-        if !dev.is_empty() {
+        let dev_lower = dev.to_lowercase();
+        let upd_lower = upd.to_lowercase();
+        let upd_includes_dev = !dev.is_empty()
+            && !upd.is_empty()
+            && (upd_lower == dev_lower
+                || upd_lower
+                    .strip_prefix(&dev_lower)
+                    .is_some_and(|rest| rest.starts_with(['_', '-', '.', ' '])));
+
+        if !dev.is_empty() && !upd_includes_dev {
             stem.push_str(dev);
         }
         if !upd.is_empty() {
@@ -681,4 +690,32 @@ fn do_run(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_filename_deduplicates_model_prefix() {
+        let p = Path::new("firmware.zip");
+        assert_eq!(
+            json_filename("PJZ110", "PJZ110_16.0.5.701(CN01)_260303", 1, p),
+            "PJZ110_16.0.5.701(CN01)_260303_ARB(1).json"
+        );
+        assert_eq!(
+            json_filename("pjz110", "PJZ110_16.0.5.701", 0, p),
+            "PJZ110_16.0.5.701_ARB(0).json"
+        );
+        // Should not strip when device_model is only a partial prefix of another token
+        assert_eq!(
+            json_filename("OP12", "OP120_1.0", 0, p),
+            "OP12_OP120_1.0_ARB(0).json"
+        );
+        // Normal concatenation when update_label does not include device_model
+        assert_eq!(
+            json_filename("op12", "10.1.100", 0, p),
+            "op12_10.1.100_ARB(0).json"
+        );
+    }
 }
