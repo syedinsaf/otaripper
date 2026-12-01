@@ -45,7 +45,8 @@ pub fn fetch_metadata(path_str: &str) -> Option<HashMap<String, String>> {
     file.seek(std::io::SeekFrom::Start(0)).ok()?;
 
     if &magic == b"PK\x03\x04" {
-        let mut archive = ZipArchive::new(&file).ok()?;
+        let reader = std::io::BufReader::with_capacity(256 * 1024, &file);
+        let mut archive = ZipArchive::new(reader).ok()?;
         return extract_metadata_from_zip(&mut archive);
     }
 
@@ -54,10 +55,7 @@ pub fn fetch_metadata(path_str: &str) -> Option<HashMap<String, String>> {
 
 #[cfg(feature = "remote")]
 fn fetch_remote(url: &str) -> Option<HashMap<String, String>> {
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .build()
-        .ok()?;
+    let client = crate::remote::build_http_client().ok()?;
 
     // Suppress the spinner to keep it clean and inline with normal extraction
     let spinner = indicatif::ProgressBar::hidden();
@@ -76,7 +74,7 @@ fn fetch_remote(url: &str) -> Option<HashMap<String, String>> {
     None
 }
 
-fn extract_metadata_from_zip<R: Read + Seek>(
+pub fn extract_metadata_from_zip<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
 ) -> Option<HashMap<String, String>> {
     let mut metadata = HashMap::new();
