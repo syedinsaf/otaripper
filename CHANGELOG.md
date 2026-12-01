@@ -120,7 +120,7 @@ This release significantly enhances the user experience by automatically parsing
 This release introduces a critical validation update to support modern Snapdragon bootloaders alongside a highly polished, robust, and interactive JSON metadata export workflow.
 
 * **Support for Modern Qualcomm SoCs (Snapdragon 8 Gen 1/2/3)**
-  * Updated [`find_hash_header`](file:///e:/Downloads/Music/otaripper/src/cmd/arbscan.rs#L109-L145) to accept hash table sizes that are a multiple of 16 (using mask `& 0xF`) instead of strictly requiring a multiple of 32 (using mask `& 0x1F`).
+  * Updated [`find_hash_header`](src/cmd/arbscan.rs) to accept hash table sizes that are a multiple of 16 (using mask `& 0xF`) instead of strictly requiring a multiple of 32 (using mask `& 0x1F`).
   * This successfully resolves scanning failures on newer Snapdragon devices utilizing **SHA-384** (48-byte digests) for Secure Boot validation, while remaining compatible with older **SHA-256** bootloaders and future-proofing the engine for potential **SHA-512** (64-byte digests) implementations.
 
 * **Robust URL & Signed URL Parsing**
@@ -143,7 +143,7 @@ This release focuses on hardening **Remote HTTP Extraction** for unreliable netw
 
 ---
 
-## Parallel HTTP Streaming
+### Parallel HTTP Streaming
 
 * **Multi-Threaded Chunking**
   * Large remote partitions are now split into multiple **8MB parallel Range requests**.
@@ -154,7 +154,7 @@ This release focuses on hardening **Remote HTTP Extraction** for unreliable netw
 
 ---
 
-## Network Resilience & UX
+### Network Resilience & UX
 
 * **Robust Connection Recovery**
   * Implemented an **infinite retry loop with exponential backoff** (500ms to 3s).
@@ -166,7 +166,7 @@ This release focuses on hardening **Remote HTTP Extraction** for unreliable netw
 
 ---
 
-## Infrastructure & Security
+### Infrastructure & Security
 
 * **Pure-Native Android Support**
   * Pinned `reqwest` to ensure a completely native TLS/networking stack. This eliminates dependencies on Java-based platform verifiers that caused panics in Android terminal environments (Termux/ADB).
@@ -187,7 +187,7 @@ This major release perfects **Remote HTTP Extraction**. You can now extract spec
 
 ---
 
-## Remote Web Streaming & OS Compatibility
+### Remote Web Streaming & OS Compatibility
 
 * **Zero-Download HTTP Extraction**
   * `otaripper` intelligently parses remote OTA zip files and streams *only the exact byte-ranges* needed for your requested partitions over the network.
@@ -199,7 +199,7 @@ This major release perfects **Remote HTTP Extraction**. You can now extract spec
 
 ---
 
-## Release Engineering
+### Release Engineering
 
 * **"Gold Standard" Master Checksums**
   * Overhauled the GitHub Actions CI pipeline to compile a single, master `checksums.txt` file per release.
@@ -219,7 +219,7 @@ This release introduces a massive performance upgrade for extraction speeds by c
 
 ---
 
-## Performance & Efficiency
+### Performance & Efficiency
 
 * **Direct Memory Mapping for STORED Zips**
   * Added a new `MappedOffset` variant to `PayloadSource`.
@@ -233,7 +233,7 @@ This release introduces a massive performance upgrade for extraction speeds by c
 
 ---
 
-## UX / CLI Improvements
+### UX / CLI Improvements
 
 * **Improved `arbscan` Error Messages**
   * Added a customized error message when global extraction flags (like `-l`, `--strict`, or `--sanity`) are accidentally used with the `arb`/`arbscan` subcommand.
@@ -241,7 +241,7 @@ This release introduces a massive performance upgrade for extraction speeds by c
 
 ---
 
-## Credits
+### Credits
 
 Special thanks to **ArKT-7** for this massive performance win and implementing the direct memory mapping logic.
 
@@ -254,7 +254,7 @@ This release merges the standalone `arbscan` utility directly into the `otarippe
 
 ---
 
-## New Features
+### New Features
 
 * **`otaripper arbscan` subcommand**
   * Built-in support for analyzing OEM Anti-Rollback (ARB) metadata from Qualcomm bootloader images (e.g., `xbl_config.img`).
@@ -274,7 +274,7 @@ This release upgrades the decompression engine to support modern Android OTA pay
 
 ---
 
-## Decompression Engine
+### Decompression Engine
 
 * **Upgraded to `liblzma v0.4.6`**
   * Replaced `xz2` with a maintained `liblzma` fork (XZ 5.8 backend).
@@ -285,7 +285,7 @@ This release upgrades the decompression engine to support modern Android OTA pay
 
 ---
 
-## CI & Infrastructure
+### CI & Infrastructure
 
 * **GitHub Actions Modernization**
   * Upgraded all CI workflows to latest versions (Version 5/6+).
@@ -294,7 +294,7 @@ This release upgrades the decompression engine to support modern Android OTA pay
 
 ---
 
-## Credits
+### Credits
 
 Special thanks to **ArKT-7** for the critical contribution of `liblzma` modernization and ARM64 payload support.
 
@@ -308,7 +308,7 @@ This major release re-architects the extraction engine for significantly improve
 
 ---
 
-## Engine Refactoring
+### Engine Refactoring
 
 * **Modular Architecture**
   * Decoupled monolithic logic into specialized `extractor` and `simd` modules.
@@ -320,7 +320,7 @@ This major release re-architects the extraction engine for significantly improve
   * Optimized non-temporal cache-bypassing mechanisms for `AVX-512`, `AVX2`, and `SSE2`.
   * Improved runtime CPU feature detection.
 
-## Build & Tooling
+### Build & Tooling
 
 * **Native Build Scripts**
   * Added `build.sh` (Linux/macOS) and `build.ps1` (Windows) for local, CPU-optimized builds.
@@ -338,7 +338,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## Highlights
+### Highlights
 
 * Significantly faster extraction on large partitions
 * Lower CPU cache pollution on write-once workloads
@@ -348,7 +348,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## New Features
+### New Features
 
 * **`otaripper clean` subcommand**
 
@@ -360,9 +360,9 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## Major Performance Improvements
+### Major Performance Improvements
 
-### Extraction Fast Paths
+#### Extraction Fast Paths
 
 * **Single contiguous extent fast path**
 
@@ -371,7 +371,7 @@ No user workflows were broken, but large internal parts of the extraction engine
   * SIMD streaming copy for large buffers
 * Eliminates unnecessary per-extent loops and bounds checks in hot paths
 
-### SIMD & Memory Copy Engine
+#### SIMD & Memory Copy Engine
 
 * Centralized SIMD dispatch via explicit `CpuSimd` selection
 * Improved non-temporal (streaming) store usage for large write-once buffers
@@ -379,7 +379,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 * Reduced runtime feature detection overhead
 * Better cache behavior under multi-threaded extraction
 
-### Threading & Scheduling
+#### Threading & Scheduling
 
 * New shared **WorkerContext** reduces `Arc` cloning and contention
 * Smarter chunked scheduling for large operation sets
@@ -388,7 +388,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## Zero / Discard Optimization
+### Zero / Discard Optimization
 
 * Detects partitions dominated by Zero / Discard operations
 * Performs a single mmap fill instead of repeated zero writes
@@ -397,7 +397,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## Reliability & Safety Improvements
+### Reliability & Safety Improvements
 
 * Stronger block size validation (including power-of-two enforcement)
 * Safer pointer handling with explicit `PartitionPtr` invariants
@@ -408,7 +408,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## UX / CLI Improvements
+### UX / CLI Improvements
 
 * Progress bars reflect real throughput (bytes, not op count)
 * Cleaner error propagation on multi-threaded failures
@@ -417,7 +417,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## Build & Platform Improvements
+### Build & Platform Improvements
 
 * Improved sequential IO hints on Linux (`posix_fadvise`, `madvise`)
 * Better mmap write behavior for large outputs
@@ -431,7 +431,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## Behavior Changes
+### Behavior Changes
 
 * Zero / Discard operations may now be skipped when proven redundant
 * Progress reporting now measures bytes written instead of operations
@@ -439,7 +439,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## Code Quality & Maintainability
+### Code Quality & Maintainability
 
 * Clearer separation between hot paths and generic logic
 * Reduced unsafe surface area in performance-critical code
@@ -449,7 +449,7 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## Fixed
+### Fixed
 
 * Cache-thrashing behavior on very large partitions
 * Subtle SIMD zero-check correctness issues
@@ -459,14 +459,14 @@ No user workflows were broken, but large internal parts of the extraction engine
 
 ---
 
-## Notes
+### Notes
 
 This release focuses on **making v2.0 faster, leaner, and more scalable** rather than adding flashy features.
 Most improvements are invisible to users — except in **dramatically improved throughput** on large OTAs.
 
 ---
 
-## Credits 
+### Credits 
 
 Thanks to all testers and contributors. Special appreciation to everyone who tested real OTAs at scale and helped refine performance, correctness, and reliability.
 
