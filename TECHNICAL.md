@@ -213,9 +213,10 @@ Vectorized non-temporal streaming stores (`_mm256_stream_si256` / `_mm512_stream
 Because arbitrary decompressed operations can start or end on unaligned byte offsets within an extent, `ExtentsWriter` explicitly calculates the destination misalignment head:
 
 ```rust
-let misalign = (dst_ptr as usize) & 31; // & 63 for AVX-512
+let misalign = (dst_ptr as usize) & 31; // & 63 for AVX-512 (equivalent to dst_ptr.align_offset(32))
 let head = if misalign == 0 { 0 } else { 32 - misalign };
 if head > 0 {
+    // Safe: streaming only runs when len >= NT_THRESHOLD (1 MiB), so dst.len() >= head is guaranteed.
     dst[..head].copy_from_slice(&src[..head]);
 }
 ```
@@ -240,7 +241,7 @@ Outputs detected SIMD capabilities and the selected execution path.
 
 ## Remote Extraction Architecture
 
-otaripper's remote HTTP extraction engine (`--remote`) is highly tuned to bypass OS-specific networking quirks while maintaining absolute reliability across varied native environments.
+otaripper's remote HTTP extraction engine (enabled by default via the `remote` Cargo feature and triggered automatically when given an `http://` or `https://` URL) is highly tuned to bypass OS-specific networking quirks while maintaining absolute reliability across varied native environments.
 
 ### Parallel Chunked Streaming (v3.1)
 
@@ -346,7 +347,7 @@ It reads the little-endian fields to retrieve the target:
 
 ### 5. Smart Auto-Detection & Sanitized Export
 When writing JSON outputs, the engine pre-processes inputs to ensure strict filesystem safety:
-* **Firmware Auto-Detection**: Automatically parses `META-INF/com/android/metadata` or `version_info.txt` JSON structures to extract both the `device_model` (e.g. `product_name` / `product_model`) and `update_label` (`version_name`) simultaneously. This skips manual prompts and directly names the output JSON file (e.g., `PJZ110_PJZ110_16.0.5.701(CN01)_260303_ARB(1).json`).
+* **Firmware Auto-Detection**: Automatically parses `META-INF/com/android/metadata` or `version_info.txt` JSON structures to extract both the `device_model` (e.g. `product_name` / `product_model`) and `update_label` (`version_name`) simultaneously. This skips manual prompts and directly names the output JSON file (e.g., `PJZ110_16.0.5.701(CN01)_260303_ARB(1).json`).
 * **CDN URL Expiry Cleansing**: Strips protocol schemes and complex query string parameters (which contain illegal Windows filesystem characters like `?`, `&`, or `=`) before generating the output filename.
 * **User Input Sanitization**: Pre-cleanses spaces, slashes, and backslashes (e.g. `16.0.7.500\`) to eliminate duplicate underscores in the generated filename.
 * **ARB Level Suffixing**: Automatically appends the actual Anti-Rollback index to the final filename (as `_ARB(N).json`), making the level instantly readable on disk.
