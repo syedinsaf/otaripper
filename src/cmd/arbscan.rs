@@ -31,6 +31,7 @@ const ELFDATA2LSB: u8 = 1;
 
 const HASH_HDR_SIZE: usize = 36;
 const HASH_SCAN_MAX: usize = 0x1000;
+const HASH_READ_LIMIT: usize = 0x8000; // 32 KiB covers max scan (0x1000) + header (36) + common (0x1000) + qti (0x1000) + oem (0x4000)
 const MAX_SEGMENT_SIZE: u64 = 20 * 1024 * 1024; // 20 MB safety cap
 
 #[derive(Serialize)]
@@ -238,11 +239,12 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
     let path_str = path.to_str().unwrap_or("");
     let is_url = path_str.starts_with("http://") || path_str.starts_with("https://");
 
-    let metadata = crate::cmd::metadata::fetch_metadata(path_str);
-
+    let mut metadata = None;
     let mut is_zip = false;
     let mut is_elf = false;
 
+    #[cfg(feature = "remote")]
+    let mut remote_client = None;
     #[cfg(feature = "remote")]
     let mut remote_reader = None;
 
@@ -250,13 +252,7 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
         #[cfg(feature = "remote")]
         {
             println!("[arbscan] Connecting to remote server...");
-            let client = reqwest::blocking::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .pool_max_idle_per_host(32)
-                .tcp_nodelay(true)
-                .tcp_keepalive(std::time::Duration::from_secs(5))
-                .user_agent(concat!("otaripper/", env!("CARGO_PKG_VERSION")))
-                .build()?;
+            let client = crate::remote::build_http_client()?;
 
             let spinner = indicatif::ProgressBar::new_spinner();
             spinner.set_style(
@@ -264,7 +260,8 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
             );
             spinner.enable_steady_tick(std::time::Duration::from_millis(69));
 
-            let mut reader = crate::remote::CachingHttpReader::new(client, path_str, &spinner)?;
+            let mut reader =
+                crate::remote::CachingHttpReader::new(client.clone(), path_str, &spinner)?;
             spinner.finish_and_clear();
 
             let mut magic = [0u8; 4];
@@ -276,6 +273,7 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
             } else if magic == [0x7f, b'E', b'L', b'F'] {
                 is_elf = true;
             }
+            remote_client = Some(client);
             remote_reader = Some(reader);
         }
         #[cfg(not(feature = "remote"))]
@@ -283,6 +281,7 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
             anyhow::bail!("HTTP remote URL streaming is not supported in this build!");
         }
     } else if path.is_dir() {
+        metadata = crate::cmd::metadata::fetch_metadata(path_str);
         println!("[arbscan] Directory detected. Scanning for bootloader image...");
         let mut files = Vec::new();
         find_files_in_dir(path, &mut files)?;
@@ -338,14 +337,16 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
         if is_url {
             #[cfg(feature = "remote")]
             {
-                if let Some(mut reader) = remote_reader {
+                if let (Some(client), Some(reader)) = (remote_client.take(), remote_reader.take()) {
                     println!("[arbscan] Remote ELF image detected. Downloading to scan...");
+                    let len = usize::try_from(reader.length())
+                        .map_err(|_| anyhow::anyhow!("Remote ELF is too large for memory"))?;
                     let temp_dir = tempfile::tempdir()?;
                     let temp_file_path = temp_dir.path().join("extracted_elf.img");
-                    {
-                        let mut temp_file = File::create(&temp_file_path)?;
-                        std::io::copy(&mut reader, &mut temp_file)?;
-                    }
+                    let noop_pb = indicatif::ProgressBar::hidden();
+                    let data =
+                        crate::remote::fetch_http_chunk(&client, path_str, 0, len, &noop_pb, len)?;
+                    std::fs::write(&temp_file_path, &data)?;
                     return match do_run(no_json, &temp_file_path, path, metadata) {
                         Ok(()) => Ok(()),
                         Err(e) => anyhow::bail!("{}", e),
@@ -366,7 +367,7 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
         let mut reader: Box<dyn ReadSeek> = if is_url {
             #[cfg(feature = "remote")]
             {
-                if let Some(r) = remote_reader {
+                if let Some(r) = remote_reader.take() {
                     Box::new(r)
                 } else {
                     anyhow::bail!("Remote reader was not initialized.");
@@ -378,15 +379,21 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
             }
         } else {
             let file = File::open(path)?;
-            Box::new(file)
+            Box::new(std::io::BufReader::with_capacity(256 * 1024, file))
         };
 
         let mut archive = ZipArchive::new(&mut reader)?;
 
-        // Check if it is a standard OTA payload zip by checking for payload.bin
-        let is_ota = archive.by_name("payload.bin").is_ok();
+        // Extract firmware metadata from the already-open ZIP archive (avoids redundant opens)
+        metadata = crate::cmd::metadata::extract_metadata_from_zip(&mut archive);
 
-        if is_ota {
+        // Check if it is a standard OTA payload zip by checking for payload.bin
+        let payload_base_offset = match archive.by_name("payload.bin") {
+            Ok(zipfile) => Some(zipfile.data_start()),
+            Err(_) => None,
+        };
+
+        if let Some(base_offset_opt) = payload_base_offset {
             println!("[arbscan] OTA package detected. Extracting xbl_config.img temporarily...");
             let temp_dir = tempfile::tempdir()?;
             let cmd = Cmd {
@@ -406,7 +413,21 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
             };
 
             let extractor = Extractor { cmd: &cmd };
-            extractor.run()?;
+            #[cfg(feature = "remote")]
+            if is_url {
+                let base_offset = base_offset_opt
+                    .ok_or_else(|| anyhow::anyhow!("Failed to find data_start inside ZIP URL"))?;
+                let client = remote_client
+                    .ok_or_else(|| anyhow::anyhow!("Remote client was not initialized."))?;
+                extractor.run_remote_preopened(path_str, client, base_offset)?;
+            } else {
+                extractor.run_without_metadata()?;
+            }
+            #[cfg(not(feature = "remote"))]
+            {
+                let _ = base_offset_opt;
+                extractor.run_without_metadata()?;
+            }
 
             let mut xbl_path = None;
             for entry in std::fs::read_dir(temp_dir.path())? {
@@ -478,9 +499,11 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
             let temp_file_path = temp_dir.path().join("extracted_bootloader.img");
 
             {
-                let mut temp_file = File::create(&temp_file_path)?;
+                let temp_file = File::create(&temp_file_path)?;
+                let mut writer = std::io::BufWriter::with_capacity(1024 * 1024, temp_file);
                 let mut entry = archive.by_name(&candidate_name)?;
-                std::io::copy(&mut entry, &mut temp_file)?;
+                std::io::copy(&mut entry, &mut writer)?;
+                writer.flush()?;
             }
 
             return match do_run(no_json, &temp_file_path, path, metadata) {
@@ -562,17 +585,13 @@ fn do_run(
         }
     }
 
-    // Select the correct HASH segment
-    let mut seg = None;
-    let mut header_off = None;
-    let mut hash_off = 0u64;
-    let mut hash_size = 0u64;
-
-    // Reuse buffer to prevent allocating multiple Vecs
+    // Select the correct HASH segment without over-reading up to 20 MiB or cloning it.
+    let mut found = None;
     let mut shared_buf = Vec::new();
 
     for (off, size) in candidates {
-        shared_buf.resize(size as usize, 0);
+        let read_len = (size as usize).min(HASH_READ_LIMIT);
+        shared_buf.resize(read_len, 0);
         file.seek(SeekFrom::Start(off))?;
         file.read_exact(&mut shared_buf)?;
 
@@ -598,26 +617,14 @@ fn do_run(
         let arb = read_le32(&shared_buf, oem_md_off + 8).unwrap_or(0);
 
         if sane_version(major) && sane_version(minor) && sane_arb(arb) {
-            seg = Some(shared_buf.clone());
-            header_off = Some(hdr);
-            hash_off = off;
-            hash_size = size;
+            found = Some((major, minor, arb, off, size));
             break;
         }
     }
 
-    let seg = seg.ok_or(ArbError::MissingMetadata(
+    let (major, minor, arb, hash_off, hash_size) = found.ok_or(ArbError::MissingMetadata(
         "Valid OEM ARB metadata not found",
     ))?;
-    let header_off = header_off.unwrap(); // We know this is Some if seg is Some
-
-    let common_sz = read_le32(&seg, header_off + 4).unwrap_or(0);
-    let qti_sz = read_le32(&seg, header_off + 8).unwrap_or(0);
-    let oem_md_off = header_off + HASH_HDR_SIZE + common_sz as usize + qti_sz as usize;
-
-    let major = read_le32(&seg, oem_md_off).unwrap_or(0);
-    let minor = read_le32(&seg, oem_md_off + 4).unwrap_or(0);
-    let arb = read_le32(&seg, oem_md_off + 8).unwrap_or(0);
 
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     println!("[arbscan] Analyzing: {}\n", file_name);
