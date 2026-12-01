@@ -85,6 +85,8 @@ Unlike many extraction tools, otaripper **verifies output images by default** an
 | **Cross-platform** | ✅ | ✅ | ⚠️ Python |
 | **Standalone binary** | ✅ | ✅ | ❌ |
 
+> *Comparison reflects upstream [`ssut/payload-dumper-go`](https://github.com/ssut/payload-dumper-go) and [`vm03/payload_dumper`](https://github.com/vm03/payload_dumper) feature sets as of 2026; maintained forks may differ.*
+>
 > otaripper is designed to fail early and cleanly rather than produce questionable output.
 
 ---
@@ -119,6 +121,8 @@ payload_dumper       ██           0.4 GB/s
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ```
+
+> *Illustrative throughput example for a local NVMe `STORED` payload extraction; actual speeds depend on storage bandwidth, compression algorithm (`raw`/`zstd`/`xz`/`bzip2`), and CPU SIMD support.*
 
 Performance scales with:
 
@@ -171,7 +175,7 @@ winget update syedinsaf.otaripper
 winget upgrade syedinsaf.otaripper
 ```
 
-## Arch Linux (AUR)
+### Arch Linux (AUR)
 
 otaripper is available on the AUR:
 
@@ -196,7 +200,7 @@ Extract everything:
 
 ```bash
 otaripper ota.zip
-````
+```
 
 List partitions:
 
@@ -265,7 +269,7 @@ Write JSON output? [y/N]: y
 Device model      : PJZ110
 Update / build    : PJZ110_16.0.5.701(CN01)_260303
 
-✔ JSON written: PJZ110_PJZ110_16.0.5.701(CN01)_260303_ARB(1).json
+✔ JSON written: PJZ110_16.0.5.701(CN01)_260303_ARB(1).json
 ```
 
 ---
@@ -370,7 +374,7 @@ A helper script is provided to:
 ```bash
 chmod +x build.sh
 ./build.sh
-````
+```
 
 Output binary:
 After running `build.sh`, a new folder named `otaripper-native`
@@ -392,7 +396,7 @@ It uses the official **Windows rustup installer** and defaults to the **MSVC too
 
 * Windows 10 / 11
 * PowerShell 5.1 or newer
-* Visual Studio Build Tools (prompted automatically if missing)
+* Visual Studio Build Tools with C++ workload (checked automatically before building)
 
 #### Usage
 
@@ -407,6 +411,8 @@ Then run:
 ```powershell
 .\build.ps1
 ```
+
+Optional flags: `.\build.ps1 -Lite` (builds `otaripper-lite.exe` without remote HTTP streaming), `.\build.ps1 -Local` (builds from the current local checkout), or `.\build.ps1 -Ref v3.6.0` (builds a specific tag/branch).
 
 Output binary:
 After running `build.ps1`, a new folder named `otaripper-native`
