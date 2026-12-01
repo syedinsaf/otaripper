@@ -6,7 +6,7 @@ use crate::proto::chromeos_update_engine::{
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::cmd::SubCmd;
-use bzip2::read::BzDecoder;
+use bzip2::bufread::BzDecoder;
 use chrono::Local;
 
 use console::Style;
@@ -16,14 +16,15 @@ use indicatif::{MultiProgress, ProgressBar, ProgressFinish, ProgressStyle};
 use memmap2::{Mmap, MmapMut};
 use prost::Message;
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context as DigestContext, SHA256, digest};
 use std::cell::RefCell;
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Component;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use std::{env, slice};
@@ -36,12 +37,20 @@ use super::simd::*;
 // ===== Android OTA limits =====
 const MIN_BLOCK_SIZE: usize = 512;
 const MAX_BLOCK_SIZE: usize = 16 * 1024 * 1024;
+const HEAVY_REPLACE_THRESHOLD: usize = 2 * 1024 * 1024;
+const NT_MIN_PARTITION_SIZE: usize = 64 * 1024 * 1024;
+#[cfg(feature = "remote")]
+const REMOTE_COALESCE_MAX: usize = 8 * 1024 * 1024;
 
-// ===== Thread-local Buffers =====
+// ===== Thread-local Buffers & Reusable Decompressors =====
 thread_local! {
     /// 1MB buffer utilized by `run_op_replace` to amortize Rayon allocation costs
     /// and to ensure SIMD streaming (non-temporal writes) can trigger for decompressed payloads.
     static COPY_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; 1024 * 1024]);
+
+    /// Reusable Zstandard decompression context per Rayon worker thread.
+    static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
 }
 
 pub enum PayloadSource {
@@ -75,6 +84,27 @@ struct Stat {
     name: String,
     bytes: u64,
     ms: u128,
+    open_ms: u128,
+    fetch_hash_ms: u128,
+    decomp_write_ms: u128,
+    final_hash_ms: u128,
+}
+
+enum ExtentLayout {
+    Monotonic(Vec<usize>),
+    NonMonotonic,
+}
+
+struct IncrementalHasherState {
+    context: DigestContext,
+    next_op: usize,
+    hashed_up_to: usize,
+}
+
+struct IncrementalHasher {
+    state: Mutex<IncrementalHasherState>,
+    completed: Vec<AtomicBool>,
+    op_end_bytes: Vec<usize>,
 }
 
 // Optional hash records for clean printing after extraction
@@ -96,12 +126,20 @@ struct CleanupState {
 struct WorkerContext {
     partition_file: Arc<MmapMut>,
     part_name: Arc<str>,
+    progress_bar: ProgressBar,
     cancellation_token: Arc<AtomicBool>,
     stats_sender: Option<crossbeam_channel::Sender<Stat>>,
     hash_sender: Option<crossbeam_channel::Sender<HashRec>>,
     first_error: Arc<Mutex<Option<anyhow::Error>>>,
     remaining_ops: Arc<AtomicUsize>,
     partition_len: usize,
+    allow_nt: bool,
+    inc_hasher: Option<IncrementalHasher>,
+    stats_enabled: bool,
+    open_ms: u128,
+    fetch_hash_ns: AtomicU64,
+    decomp_write_ns: AtomicU64,
+    final_hash_ns: AtomicU64,
 }
 
 pub(super) struct Extractor<'a> {
@@ -192,6 +230,33 @@ impl<'a> Extractor<'a> {
             }
         }
 
+        self.run_internal(true, None)
+    }
+
+    pub(crate) fn run_without_metadata(&self) -> Result<()> {
+        self.run_internal(false, None)
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn run_remote_preopened(
+        &self,
+        url: &str,
+        client: reqwest::blocking::Client,
+        base_offset: u64,
+    ) -> Result<()> {
+        self.run_internal(false, Some((url.to_string(), client, base_offset)))
+    }
+
+    fn run_internal(
+        &self,
+        need_metadata: bool,
+        #[cfg(feature = "remote")] preopened_remote: Option<(
+            String,
+            reqwest::blocking::Client,
+            u64,
+        )>,
+        #[cfg(not(feature = "remote"))] preopened_remote: Option<()>,
+    ) -> Result<()> {
         // Initialize SIMD detection early - this ensures SIMD capabilities are
         // detected and available for all operations throughout the extraction
         let simd = CpuSimd::get();
@@ -244,7 +309,28 @@ impl<'a> Extractor<'a> {
 
         let payload_path_str = payload_path.to_str().context("Path is not valid UTF-8")?;
 
-        let metadata = crate::cmd::metadata::fetch_metadata(payload_path_str);
+        let setup_start = if self.cmd.stats {
+            Some(Instant::now())
+        } else {
+            None
+        };
+
+        let (payload_source, metadata) = {
+            #[cfg(feature = "remote")]
+            if let Some((_url, client, base_offset)) = preopened_remote {
+                let src =
+                    self.fetch_remote_manifest_with_client(payload_path_str, client, base_offset)?;
+                (src, None)
+            } else {
+                self.open_payload_file(payload_path_str, need_metadata)?
+            }
+            #[cfg(not(feature = "remote"))]
+            {
+                let _ = preopened_remote;
+                self.open_payload_file(payload_path_str, need_metadata)?
+            }
+        };
+
         if let Some(ref meta) = metadata
             && !self.cmd.quiet
         {
@@ -286,7 +372,6 @@ impl<'a> Extractor<'a> {
             println!();
         }
 
-        let payload_source = self.open_payload_file(payload_path_str)?;
         let payload_parsed = match &payload_source {
             #[cfg(feature = "remote")]
             PayloadSource::Remote {
@@ -303,7 +388,9 @@ impl<'a> Extractor<'a> {
             local_source => {
                 let bytes: &[u8] = match local_source {
                     PayloadSource::Mapped(m) => m,
-                    PayloadSource::MappedOffset(m, offset) => &m[*offset..],
+                    PayloadSource::MappedOffset(m, offset) => m
+                        .get(*offset..)
+                        .context("payload offset exceeds mapped zip length")?,
                     PayloadSource::Owned(v) => v,
                     PayloadSource::Temp(m, _) => m,
                     #[cfg(feature = "remote")]
@@ -316,12 +403,6 @@ impl<'a> Extractor<'a> {
 
         let mut manifest =
             DeltaArchiveManifest::decode(payload.manifest).context("unable to parse manifest")?;
-
-        // 1. Identify if the payload contains any incremental operations
-        let has_incremental_ops = manifest
-            .partitions
-            .iter()
-            .any(Self::is_incremental_partition);
 
         let block_size = manifest.block_size.context(
             "The update file is missing critical metadata (block_size). It is likely corrupted.",
@@ -388,7 +469,11 @@ impl<'a> Extractor<'a> {
             return Ok(());
         }
 
-        // 3. EXTRACTION GUARD: Bail if incremental
+        // 3. EXTRACTION GUARD: Identify and bail if incremental
+        let has_incremental_ops = manifest
+            .partitions
+            .iter()
+            .any(Self::is_incremental_partition);
         if has_incremental_ops {
             let bold_cyan = Style::new().bold().cyan();
             let bold_yellow = Style::new().bold().yellow();
@@ -468,6 +553,47 @@ impl<'a> Extractor<'a> {
                 self.cmd.partitions.is_empty() || self.cmd.partitions.contains(&u.partition_name)
             })
             .count();
+
+        let setup_ms = setup_start.map(|t| t.elapsed().as_millis());
+
+        // On Linux selective extraction (-p), advise WillNeed only on selected partition data ranges
+        #[cfg(target_os = "linux")]
+        if !self.cmd.partitions.is_empty() {
+            let mmap_opt = match &payload_source {
+                PayloadSource::Mapped(m)
+                | PayloadSource::MappedOffset(m, _)
+                | PayloadSource::Temp(m, _) => Some(m),
+                _ => None,
+            };
+            if let Some(mmap) = mmap_opt {
+                let data_base = (payload.manifest.as_ptr() as usize - mmap.as_ptr() as usize)
+                    + payload.manifest.len()
+                    + payload.metadata_signature.map_or(0, |s| s.len());
+                for u in &manifest.partitions {
+                    if self.cmd.partitions.contains(&u.partition_name) {
+                        let mut min_off = u64::MAX;
+                        let mut max_end = 0u64;
+                        for op in &u.operations {
+                            if let (Some(off), Some(len)) = (op.data_offset, op.data_length)
+                                && len > 0
+                            {
+                                min_off = min_off.min(off);
+                                max_end = max_end.max(off.saturating_add(len));
+                            }
+                        }
+                        if max_end > min_off {
+                            let start = data_base.saturating_add(min_off as usize);
+                            let len = ((max_end - min_off) as usize).min(128 * 1024 * 1024);
+                            if start < mmap.len() {
+                                let clamped = len.min(mmap.len() - start);
+                                let _ =
+                                    mmap.advise_range(memmap2::Advice::WillNeed, start, clamped);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Strict mode sanity: ensure hashes exist when required
         if self.cmd.strict {
@@ -708,7 +834,13 @@ impl<'a> Extractor<'a> {
             self.handle_critical_error(&cleanup_state, &first_error)?;
         }
 
-        self.print_final_reports(hash_receiver, stats_receiver, total_start, &partition_dir)?;
+        self.print_final_reports(
+            hash_receiver,
+            stats_receiver,
+            total_start,
+            setup_ms,
+            &partition_dir,
+        )?;
 
         if let Ok(mut state) = cleanup_state.lock() {
             state.files.clear();
@@ -736,7 +868,25 @@ impl<'a> Extractor<'a> {
         hash_sender: &Option<crossbeam_channel::Sender<HashRec>>,
         simd: CpuSimd,
     ) -> Result<bool> {
-        self.validate_non_overlapping_extents(&update.operations)
+        let part_start = if self.cmd.stats {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let open_start = if self.cmd.stats {
+            Some(Instant::now())
+        } else {
+            None
+        };
+
+        let partition_len = update
+            .new_partition_info
+            .as_ref()
+            .and_then(|info| info.size)
+            .context("unable to determine output file size")? as usize;
+
+        let layout = self
+            .validate_non_overlapping_extents(&update.operations, block_size, partition_len)
             .with_context(|| format!("Invalid extents in partition '{}'", update.partition_name))?;
 
         if cancellation_token.load(Ordering::Acquire) {
@@ -758,109 +908,111 @@ impl<'a> Extractor<'a> {
             }
         }
 
-        let part_start = if self.cmd.stats {
-            Some(Instant::now())
+        let open_ms = open_start.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+
+        let needs_partition_hash = (!self.cmd.no_verify
+            && update
+                .new_partition_info
+                .as_ref()
+                .and_then(|info| info.hash.as_ref())
+                .is_some())
+            || self.cmd.print_hash;
+
+        let inc_hasher = if needs_partition_hash {
+            match layout {
+                ExtentLayout::Monotonic(op_end_bytes) => Some(IncrementalHasher {
+                    state: Mutex::new(IncrementalHasherState {
+                        context: DigestContext::new(&SHA256),
+                        next_op: 0,
+                        hashed_up_to: 0,
+                    }),
+                    completed: (0..update.operations.len())
+                        .map(|_| AtomicBool::new(false))
+                        .collect(),
+                    op_end_bytes,
+                }),
+                ExtentLayout::NonMonotonic => None,
+            }
         } else {
             None
         };
 
+        let allow_nt = self.cmd.no_verify || partition_len >= NT_MIN_PARTITION_SIZE;
+
         let ctx = Arc::new(WorkerContext {
             partition_file: partition_file.clone(),
             part_name: Arc::from(update.partition_name.as_str()),
+            progress_bar,
             cancellation_token: cancellation_token.clone(),
             stats_sender: stats_sender.clone(),
             hash_sender: hash_sender.clone(),
             first_error: first_error.clone(),
             remaining_ops: Arc::new(AtomicUsize::new(update.operations.len())),
             partition_len,
+            allow_nt,
+            inc_hasher,
+            stats_enabled: self.cmd.stats,
+            open_ms,
+            fetch_hash_ns: AtomicU64::new(0),
+            decomp_write_ns: AtomicU64::new(0),
+            final_hash_ns: AtomicU64::new(0),
         });
 
         let ops = &update.operations;
         let base_ptr = PartitionPtr(partition_file.as_ptr() as *mut u8);
 
-        if ops.len() <= 2 {
-            self.dispatch_serial(
-                ctx,
-                ops,
-                payload,
-                base_ptr,
-                block_size,
-                simd,
-                progress_bar,
-                update,
-                part_index,
-                part_start,
-            )?;
-        } else {
-            self.dispatch_parallel(
-                scope,
-                ctx,
-                ops,
-                payload,
-                base_ptr,
-                block_size,
-                simd,
-                progress_bar,
-                update,
-                part_index,
-                part_start,
-            );
-        }
+        self.dispatch_parallel(
+            scope, ctx, ops, payload, base_ptr, block_size, simd, update, part_index, part_start,
+        );
 
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_serial(
-        &self,
-        ctx: Arc<WorkerContext>,
-        ops: &[InstallOperation],
-        payload: &Payload,
-        base_ptr: PartitionPtr,
-        block_size: usize,
-        simd: CpuSimd,
-        progress_bar: ProgressBar,
-        update: &PartitionUpdate,
-        part_index: usize,
-        part_start: Option<Instant>,
-    ) -> Result<()> {
-        for op in ops {
-            if ctx.cancellation_token.load(Ordering::Acquire) {
-                break;
+    #[inline]
+    fn record_worker_error(ctx: &WorkerContext, err: anyhow::Error) {
+        if let Ok(mut slot) = ctx.first_error.lock() {
+            ctx.cancellation_token.store(true, Ordering::Release);
+            if slot.is_none() {
+                *slot = Some(err.context(format!("Error in partition '{}'", ctx.part_name)));
             }
+        } else {
+            eprintln!(
+                "\nCritical error: An extraction error occurred, and the system additionally failed to acquire a lock to record the details. Aborting..."
+            );
+            ctx.cancellation_token.store(true, Ordering::Release);
+        }
+    }
 
-            match self.run_op_raw(
-                op,
-                payload,
-                base_ptr,
-                ctx.partition_len,
-                block_size,
-                &ctx.part_name,
-                simd,
-                &progress_bar,
-            ) {
-                Ok(()) => {}
-                Err(e) if let Ok(mut slot) = ctx.first_error.lock() => {
-                    ctx.cancellation_token.store(true, Ordering::Release);
-                    if slot.is_none() {
-                        *slot = Some(e.context(format!("Error in partition '{}'", ctx.part_name)));
-                    }
-                    return Ok(());
-                }
-                Err(_) => {
-                    eprintln!(
-                        "\nCritical error: An extraction error occurred, and the system additionally failed to acquire a lock to record the details. Aborting..."
-                    );
-                    ctx.cancellation_token.store(true, Ordering::Release);
-                    return Ok(());
-                }
+    fn advance_incremental_hash(&self, ctx: &WorkerContext, op_idx: usize) {
+        let Some(inc) = ctx.inc_hasher.as_ref() else {
+            return;
+        };
+        inc.completed[op_idx].store(true, Ordering::Release);
+        let Ok(mut guard) = inc.state.try_lock() else {
+            return;
+        };
+        let hash_start = if ctx.stats_enabled {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        while guard.next_op < inc.completed.len()
+            && inc.completed[guard.next_op].load(Ordering::Acquire)
+        {
+            guard.next_op += 1;
+        }
+        if guard.next_op > 0 {
+            let target = inc.op_end_bytes[guard.next_op - 1];
+            let start = guard.hashed_up_to;
+            if target > start {
+                guard.context.update(&ctx.partition_file[start..target]);
+                guard.hashed_up_to = target;
             }
         }
-
-        if !ctx.cancellation_token.load(Ordering::Acquire) {
-            self.post_process_partition(&ctx, update, simd, part_index, part_start);
+        if let Some(t) = hash_start {
+            ctx.final_hash_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -873,39 +1025,263 @@ impl<'a> Extractor<'a> {
         base_ptr: PartitionPtr,
         block_size: usize,
         simd: CpuSimd,
-        progress_bar: ProgressBar,
         update: &'s PartitionUpdate,
         part_index: usize,
         part_start: Option<Instant>,
     ) {
-        let chunk_size = if ops.len() < 64 { 8 } else { 16 };
-
-        for chunk in ops.chunks(chunk_size) {
-            let pb = progress_bar.clone();
+        if ops.is_empty() {
             let ctx = ctx.clone();
-
             scope.spawn(move |_| {
-                for op in chunk {
-                    if ctx.cancellation_token.load(Ordering::Acquire) { return; }
+                if !ctx.cancellation_token.load(Ordering::Acquire) {
+                    self.post_process_partition(&ctx, update, simd, part_index, part_start);
+                }
+            });
+            return;
+        }
 
-                    match self.run_op_raw(op, payload, base_ptr, ctx.partition_len, block_size, &ctx.part_name, simd, &pb) {
-                        Ok(()) => {},
-                        Err(e) if let Ok(mut slot) = ctx.first_error.lock() => {
-                            ctx.cancellation_token.store(true, Ordering::Release);
-                            if slot.is_none() {
-                                *slot = Some(e.context(format!("Error in partition '{}'", ctx.part_name)));
+        #[cfg(feature = "remote")]
+        if let crate::payload::PayloadData::Remote {
+            url,
+            data_offset,
+            client,
+        } = &payload.data
+        {
+            // Coalesce contiguous operations into 8 MiB Range-fetch batches
+            struct RemoteBatch<'a> {
+                start_idx: usize,
+                ops: &'a [InstallOperation],
+                data_start: u64,
+                data_end: u64,
+                total_dst_size: usize,
+            }
+
+            let mut batches: Vec<RemoteBatch<'s>> = Vec::new();
+            let mut batch_start_idx = 0usize;
+            let mut batch_data_start = 0u64;
+            let mut batch_data_end = 0u64;
+            let mut batch_dst_size = 0usize;
+            let mut has_data = false;
+
+            for (idx, op) in ops.iter().enumerate() {
+                let op_len = op.data_length.unwrap_or(0);
+                let op_off = op.data_offset.unwrap_or(0);
+                let op_dst: usize = op
+                    .dst_extents
+                    .iter()
+                    .filter_map(|e| e.num_blocks)
+                    .map(|b| (b as usize).saturating_mul(block_size))
+                    .sum();
+
+                let can_merge = if op_len == 0 {
+                    batch_dst_size < HEAVY_REPLACE_THRESHOLD || idx == batch_start_idx
+                } else if !has_data {
+                    true
+                } else {
+                    op_off == batch_data_end
+                        && (batch_data_end - batch_data_start) + op_len
+                            <= REMOTE_COALESCE_MAX as u64
+                };
+
+                if !can_merge && idx > batch_start_idx {
+                    batches.push(RemoteBatch {
+                        start_idx: batch_start_idx,
+                        ops: &ops[batch_start_idx..idx],
+                        data_start: batch_data_start,
+                        data_end: batch_data_end,
+                        total_dst_size: batch_dst_size,
+                    });
+                    batch_start_idx = idx;
+                    batch_data_start = 0;
+                    batch_data_end = 0;
+                    batch_dst_size = 0;
+                    has_data = false;
+                }
+
+                if op_len > 0 {
+                    if !has_data {
+                        batch_data_start = op_off;
+                        batch_data_end = op_off.saturating_add(op_len);
+                        has_data = true;
+                    } else {
+                        batch_data_end = batch_data_end.saturating_add(op_len);
+                    }
+                }
+                batch_dst_size = batch_dst_size.saturating_add(op_dst);
+            }
+
+            if batch_start_idx < ops.len() {
+                batches.push(RemoteBatch {
+                    start_idx: batch_start_idx,
+                    ops: &ops[batch_start_idx..],
+                    data_start: batch_data_start,
+                    data_end: batch_data_end,
+                    total_dst_size: batch_dst_size,
+                });
+            }
+
+            for batch in batches {
+                let ctx = ctx.clone();
+                scope.spawn(move |_| {
+                    if ctx.cancellation_token.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    let batch_buf = if batch.data_end > batch.data_start {
+                        let fetch_start = if ctx.stats_enabled {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        let range_len = (batch.data_end - batch.data_start) as usize;
+                        let start = *data_offset + batch.data_start;
+                        let res = crate::remote::fetch_http_chunk(
+                            client,
+                            url,
+                            start,
+                            range_len,
+                            &ctx.progress_bar,
+                            batch.total_dst_size,
+                        );
+                        if let Some(t) = fetch_start {
+                            ctx.fetch_hash_ns
+                                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        match res {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                Self::record_worker_error(&ctx, e);
+                                return;
                             }
+                        }
+                    } else {
+                        None
+                    };
+
+                    for (local_i, op) in batch.ops.iter().enumerate() {
+                        if ctx.cancellation_token.load(Ordering::Acquire) {
                             return;
                         }
-                        Err(_) => {
-                            eprintln!("\nCritical error: An extraction error occurred, and the system additionally failed to acquire a lock to record the details. Aborting...");
-                            ctx.cancellation_token.store(true, Ordering::Release);
+                        let op_idx = batch.start_idx + local_i;
+                        let op_slice: Option<&[u8]> = if let Some(ref buf) = batch_buf {
+                            let len = op.data_length.unwrap_or(0) as usize;
+                            if len > 0 {
+                                let rel = (op.data_offset.unwrap_or(0) - batch.data_start) as usize;
+                                Some(&buf[rel..rel + len])
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        match self.run_op_with_data(
+                            op, op_slice, payload, base_ptr, block_size, simd, &ctx,
+                        ) {
+                            Ok(written_dst) => {
+                                if batch_buf.is_none() && written_dst > 0 {
+                                    ctx.progress_bar.inc(written_dst as u64);
+                                }
+                                self.advance_incremental_hash(&ctx, op_idx);
+                            }
+                            Err(e) => {
+                                Self::record_worker_error(&ctx, e);
+                                return;
+                            }
+                        }
+                    }
+
+                    if ctx
+                        .remaining_ops
+                        .fetch_sub(batch.ops.len(), Ordering::AcqRel)
+                        == batch.ops.len()
+                        && !ctx.cancellation_token.load(Ordering::Acquire)
+                    {
+                        self.post_process_partition(&ctx, update, simd, part_index, part_start);
+                    }
+                });
+            }
+            return;
+        }
+
+        // Local mode: weight-based task scheduling
+        // Heavy ops (compressed or >= 2 MiB Replace) get grain size 1;
+        // cheap ops (Zero/Discard or small Replace) batch up to 16 ops or 2 MiB.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut batch_start = 0usize;
+        let mut batch_bytes = 0usize;
+
+        for (idx, op) in ops.iter().enumerate() {
+            let op_dst_bytes: usize = op
+                .dst_extents
+                .iter()
+                .filter_map(|e| e.num_blocks)
+                .map(|b| (b as usize).saturating_mul(block_size))
+                .sum();
+            let op_type = Type::try_from(op.r#type).ok();
+            let is_heavy = matches!(
+                op_type,
+                Some(Type::ReplaceXz | Type::ReplaceZstd | Type::ReplaceBz)
+            ) || (matches!(op_type, Some(Type::Replace))
+                && op_dst_bytes >= HEAVY_REPLACE_THRESHOLD);
+
+            if is_heavy {
+                if idx > batch_start {
+                    ranges.push((batch_start, idx));
+                }
+                ranges.push((idx, idx + 1));
+                batch_start = idx + 1;
+                batch_bytes = 0;
+            } else {
+                batch_bytes = batch_bytes.saturating_add(op_dst_bytes);
+                if (idx + 1 - batch_start) >= 16 || batch_bytes >= HEAVY_REPLACE_THRESHOLD {
+                    ranges.push((batch_start, idx + 1));
+                    batch_start = idx + 1;
+                    batch_bytes = 0;
+                }
+            }
+        }
+        if batch_start < ops.len() {
+            ranges.push((batch_start, ops.len()));
+        }
+
+        for (start_idx, end_idx) in ranges {
+            let ctx = ctx.clone();
+            let chunk = &ops[start_idx..end_idx];
+
+            scope.spawn(move |_| {
+                let mut pending_pb_bytes = 0u64;
+                for (local_i, op) in chunk.iter().enumerate() {
+                    if ctx.cancellation_token.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let op_idx = start_idx + local_i;
+                    match self.run_op_with_data(op, None, payload, base_ptr, block_size, simd, &ctx)
+                    {
+                        Ok(written_dst) => {
+                            pending_pb_bytes += written_dst as u64;
+                            if pending_pb_bytes >= 4 * 1024 * 1024 {
+                                ctx.progress_bar.inc(pending_pb_bytes);
+                                pending_pb_bytes = 0;
+                            }
+                            self.advance_incremental_hash(&ctx, op_idx);
+                        }
+                        Err(e) => {
+                            if pending_pb_bytes > 0 {
+                                ctx.progress_bar.inc(pending_pb_bytes);
+                            }
+                            Self::record_worker_error(&ctx, e);
                             return;
                         }
                     }
                 }
 
-                if ctx.remaining_ops.fetch_sub(chunk.len(), Ordering::AcqRel) == chunk.len() {
+                if pending_pb_bytes > 0 {
+                    ctx.progress_bar.inc(pending_pb_bytes);
+                }
+
+                if ctx.remaining_ops.fetch_sub(chunk.len(), Ordering::AcqRel) == chunk.len()
+                    && !ctx.cancellation_token.load(Ordering::Acquire)
+                {
                     self.post_process_partition(&ctx, update, simd, part_index, part_start);
                 }
             });
@@ -945,6 +1321,7 @@ impl<'a> Extractor<'a> {
         hash_receiver: Option<crossbeam_channel::Receiver<HashRec>>,
         stats_receiver: Option<crossbeam_channel::Receiver<Stat>>,
         total_start: Option<Instant>,
+        setup_ms: Option<u128>,
         partition_dir: &Path,
     ) -> Result<()> {
         if let Some(receiver) = hash_receiver {
@@ -970,6 +1347,9 @@ impl<'a> Extractor<'a> {
                 let total_bytes: u64 = v.iter().map(|s| s.bytes).sum();
                 let wall_ms = total_start.map(|t| t.elapsed().as_millis()).unwrap_or(0);
                 eprintln!("\nExtraction statistics:");
+                if let Some(s_ms) = setup_ms {
+                    eprintln!("  Setup (open + manifest): {} ms", s_ms);
+                }
                 for s in v.iter() {
                     let gbps = if s.ms > 0 {
                         (s.bytes as f64) / (s.ms as f64) / 1_000_000.0
@@ -977,11 +1357,15 @@ impl<'a> Extractor<'a> {
                         0.0
                     };
                     eprintln!(
-                        "  - {}: {} in {} ms ({:.2} GB/s)",
+                        "  - {}: {} in {} ms ({:.2} GB/s) [open={}ms, fetch+hash={}ms, decomp+write={}ms, final-hash={}ms]",
                         s.name,
                         indicatif::HumanBytes(s.bytes),
                         s.ms,
-                        gbps
+                        gbps,
+                        s.open_ms,
+                        s.fetch_hash_ms,
+                        s.decomp_write_ms,
+                        s.final_hash_ms
                     );
                 }
                 if wall_ms > 0 {
@@ -1041,28 +1425,66 @@ impl<'a> Extractor<'a> {
         part_start: Option<Instant>,
     ) {
         let is_cancelled = || ctx.cancellation_token.load(Ordering::Acquire);
+        if is_cancelled() {
+            return;
+        }
 
         let final_slice: &[u8] = &ctx.partition_file;
+        let expected_hash = update
+            .new_partition_info
+            .as_ref()
+            .and_then(|info| info.hash.as_ref());
 
         let mut computed_digest_opt: Option<[u8; 32]> = None;
 
-        if !self.cmd.no_verify {
-            if let Some(hash) = update
-                .new_partition_info
-                .as_ref()
-                .and_then(|info| info.hash.as_ref())
-            {
-                match self.verify_sha256_returning(final_slice, hash) {
-                    Ok(d) => computed_digest_opt = Some(d),
-                    Err(e) => {
-                        ctx.cancellation_token.store(true, Ordering::Release);
-                        eprintln!(
-                            "\nCritical error: Output verification failed for '{}': {}",
-                            ctx.part_name, e
-                        );
-                        return;
-                    }
+        let compute_partition_digest = |final_slice: &[u8]| -> [u8; 32] {
+            let hash_start = if ctx.stats_enabled {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let arr = if let Some(inc) = ctx.inc_hasher.as_ref() {
+                let mut guard = match inc.state.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let start = guard.hashed_up_to;
+                if start < ctx.partition_len {
+                    guard.context.update(&final_slice[start..ctx.partition_len]);
+                    guard.hashed_up_to = ctx.partition_len;
                 }
+                let finished =
+                    std::mem::replace(&mut guard.context, DigestContext::new(&SHA256)).finish();
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(finished.as_ref());
+                arr
+            } else {
+                let d = digest(&SHA256, final_slice);
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(d.as_ref());
+                arr
+            };
+            if let Some(t) = hash_start {
+                ctx.final_hash_ns
+                    .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            arr
+        };
+
+        if !self.cmd.no_verify {
+            if let Some(hash) = expected_hash {
+                let got = compute_partition_digest(final_slice);
+                if got.as_slice() != hash.as_slice() {
+                    ctx.cancellation_token.store(true, Ordering::Release);
+                    eprintln!(
+                        "\nCritical error: Output verification failed for '{}': hash mismatch: expected {}, got {}",
+                        ctx.part_name,
+                        hex::encode(hash),
+                        hex::encode(got)
+                    );
+                    return;
+                }
+                computed_digest_opt = Some(got);
             } else if self.cmd.strict {
                 ctx.cancellation_token.store(true, Ordering::Release);
                 eprintln!(
@@ -1091,14 +1513,8 @@ impl<'a> Extractor<'a> {
         }
 
         if let Some(sender) = ctx.hash_sender.as_ref() {
-            let digest = if let Some(d) = computed_digest_opt {
-                d
-            } else {
-                let d = digest(&SHA256, final_slice);
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(d.as_ref());
-                arr
-            };
+            let digest =
+                computed_digest_opt.unwrap_or_else(|| compute_partition_digest(final_slice));
 
             let hexstr = hex::encode(digest);
             let _ = sender.send(HashRec {
@@ -1114,6 +1530,10 @@ impl<'a> Extractor<'a> {
                 name: ctx.part_name.to_string(),
                 bytes: ctx.partition_len as u64,
                 ms: elapsed.as_millis(),
+                open_ms: ctx.open_ms,
+                fetch_hash_ms: (ctx.fetch_hash_ns.load(Ordering::Relaxed) / 1_000_000) as u128,
+                decomp_write_ms: (ctx.decomp_write_ns.load(Ordering::Relaxed) / 1_000_000) as u128,
+                final_hash_ms: (ctx.final_hash_ns.load(Ordering::Relaxed) / 1_000_000) as u128,
             });
         }
     }
@@ -1121,88 +1541,172 @@ impl<'a> Extractor<'a> {
     /// # Soundness
     /// This function is the core of otaripper's high-performance extraction.
     /// It is sound because:
-    /// 1.`base_ptr` is guaranteed to be valid for `partition_len` as long as the
-    ///   `partition_file` Mmap is alive.
+    /// 1. `base_ptr` is guaranteed to be valid for `partition_len` as long as the
+    ///    `partition_file` Mmap is alive.
     /// 2. Scoped threads (`rayon::scope`) ensure that worker threads cannot outlive
-    ///   the `Mmap` lifetime.
+    ///    the `Mmap` lifetime.
     /// 3. `validate_non_overlapping_extents` proves that no two threads can receive
-    ///   the same memory range, preventing data races and mutable aliasing UB.
+    ///    the same memory range, preventing data races and mutable aliasing UB.
     #[allow(clippy::too_many_arguments)]
-    fn run_op_raw(
+    fn run_op_with_data(
         &self,
         op: &InstallOperation,
+        pre_fetched_data: Option<&[u8]>,
         payload: &Payload,
         base_ptr: PartitionPtr,
-        partition_len: usize,
         block_size: usize,
-        partition_name: &str,
         simd: CpuSimd,
-        pb: &ProgressBar,
-    ) -> Result<()> {
+        ctx: &WorkerContext,
+    ) -> Result<usize> {
         let op_type = Type::try_from(op.r#type)?;
-        let raw_extents =
-            self.extract_dst_extents_raw(op, base_ptr.0, partition_len, block_size)?;
 
-        // SAFETY: Reconstitute pointer inside the thread.
-        // Sound because extents are non-overlapping and threads are scoped to the Mmap lifetime.
-        let mut dst_extents = Vec::with_capacity(raw_extents.len());
-
-        for (ptr, len) in raw_extents {
-            // SAFETY: extract_dst_extents_raw bounds-checked ptr..ptr+len inside the mmap,
+        // Zero-allocation stack fast-path for single-extent ops (>95% of ops)
+        let mut single_extent: [&mut [u8]; 1] = [&mut []];
+        let mut multi_extents: Vec<&mut [u8]>;
+        let dst_extents: &mut [&mut [u8]] = if op.dst_extents.len() == 1 {
+            let (ptr, len) = self.checked_extent_ptr(
+                &op.dst_extents[0],
+                base_ptr.0,
+                ctx.partition_len,
+                block_size,
+            )?;
+            // SAFETY: checked_extent_ptr bounds-checked ptr..ptr+len inside the mmap,
             // and validate_non_overlapping_extents proved all worker extents are disjoint.
-            dst_extents.push(unsafe { slice::from_raw_parts_mut(ptr, len) });
-        }
+            single_extent[0] = unsafe { slice::from_raw_parts_mut(ptr, len) };
+            &mut single_extent[..]
+        } else {
+            multi_extents = Vec::with_capacity(op.dst_extents.len());
+            for extent in &op.dst_extents {
+                let (ptr, len) =
+                    self.checked_extent_ptr(extent, base_ptr.0, ctx.partition_len, block_size)?;
+                // SAFETY: checked_extent_ptr bounds-checked ptr..ptr+len inside the mmap,
+                // and validate_non_overlapping_extents proved all worker extents are disjoint.
+                multi_extents.push(unsafe { slice::from_raw_parts_mut(ptr, len) });
+            }
+            &mut multi_extents[..]
+        };
 
         let total_dst_size: usize = dst_extents.iter().map(|e| e.len()).sum();
 
+        let get_verified_data = || -> Result<std::borrow::Cow<'_, [u8]>> {
+            let fh_start = if ctx.stats_enabled {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let res = if let Some(slice) = pre_fetched_data {
+                if !self.cmd.no_verify
+                    && let Some(hash) = &op.data_sha256_hash
+                {
+                    self.verify_sha256(slice, hash).context("hash mismatch")?;
+                }
+                Ok(std::borrow::Cow::Borrowed(slice))
+            } else {
+                self.extract_data(op, payload, &ctx.progress_bar, total_dst_size)
+            };
+            if let Some(t) = fh_start {
+                ctx.fetch_hash_ns
+                    .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            res
+        };
+
         match op_type {
             Type::Replace => {
-                let data = self.extract_data(op, payload, pb, total_dst_size)?;
+                let data = get_verified_data()?;
+                let dw_start = if ctx.stats_enabled {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 self.run_op_replace_slice(
                     &data,
-                    &mut dst_extents,
+                    dst_extents,
                     block_size,
                     total_dst_size,
                     simd,
+                    ctx.allow_nt,
                 )?;
-                if matches!(payload.data, crate::payload::PayloadData::Local(_)) {
-                    pb.inc(total_dst_size as u64);
+                if let Some(t) = dw_start {
+                    ctx.decomp_write_ns
+                        .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                Ok(())
+                Ok(total_dst_size)
             }
             Type::ReplaceBz => {
-                let data = self.extract_data(op, payload, pb, total_dst_size)?;
+                let data = get_verified_data()?;
+                let dw_start = if ctx.stats_enabled {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 let mut decoder = BzDecoder::new(&*data);
-                self.run_op_replace(&mut decoder, &mut dst_extents, block_size, simd)?;
-                if matches!(payload.data, crate::payload::PayloadData::Local(_)) {
-                    pb.inc(total_dst_size as u64);
+                self.run_op_replace(&mut decoder, dst_extents, block_size, simd, ctx.allow_nt)?;
+                if let Some(t) = dw_start {
+                    ctx.decomp_write_ns
+                        .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                Ok(())
+                Ok(total_dst_size)
             }
             Type::ReplaceXz => {
-                let data = self.extract_data(op, payload, pb, total_dst_size)?;
-                let mut decoder = liblzma::read::XzDecoder::new(&*data);
-                self.run_op_replace(&mut decoder, &mut dst_extents, block_size, simd)?;
-                if matches!(payload.data, crate::payload::PayloadData::Local(_)) {
-                    pb.inc(total_dst_size as u64);
+                let data = get_verified_data()?;
+                let dw_start = if ctx.stats_enabled {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                let mut decoder = liblzma::bufread::XzDecoder::new(&*data);
+                self.run_op_replace(&mut decoder, dst_extents, block_size, simd, ctx.allow_nt)?;
+                if let Some(t) = dw_start {
+                    ctx.decomp_write_ns
+                        .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                Ok(())
+                Ok(total_dst_size)
             }
             Type::ReplaceZstd => {
-                let data = self.extract_data(op, payload, pb, total_dst_size)?;
-                let mut decoder = zstd::stream::read::Decoder::new(&*data)
-                    .context("failed to initialize zstd decoder")?;
-                self.run_op_replace(&mut decoder, &mut dst_extents, block_size, simd)?;
-                if matches!(payload.data, crate::payload::PayloadData::Local(_)) {
-                    pb.inc(total_dst_size as u64);
+                let data = get_verified_data()?;
+                let dw_start = if ctx.stats_enabled {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                if dst_extents.len() == 1 {
+                    let dst = &mut dst_extents[0];
+                    let total_read = ZSTD_DECOMPRESSOR.with(|cell| -> Result<usize> {
+                        let mut opt = cell.borrow_mut();
+                        let dec = match opt.as_mut() {
+                            Some(d) => d,
+                            None => opt.insert(
+                                zstd::bulk::Decompressor::new()
+                                    .context("failed to initialize zstd decompressor")?,
+                            ),
+                        };
+                        dec.decompress_to_buffer(&data, *dst)
+                            .context("zstd decompression failed")
+                    })?;
+                    if total_read < dst.len() {
+                        dst[total_read..].fill(0);
+                    }
+                    let bytes_read_aligned = total_read.div_ceil(block_size) * block_size;
+                    ensure!(
+                        bytes_read_aligned == total_dst_size,
+                        "more dst blocks than data, even with padding"
+                    );
+                } else {
+                    let mut decoder = zstd::stream::read::Decoder::with_buffer(&*data)
+                        .context("failed to initialize zstd decoder")?;
+                    self.run_op_replace(&mut decoder, dst_extents, block_size, simd, ctx.allow_nt)?;
                 }
-                Ok(())
+                if let Some(t) = dw_start {
+                    ctx.decomp_write_ns
+                        .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                Ok(total_dst_size)
             }
             Type::Zero | Type::Discard => {
                 // the OS kernel guarantees new file sectors are strictly zeroed.
                 // we safely bypass user-space filling completely to save disk I/O
-                pb.inc(total_dst_size as u64);
-                Ok(())
+                Ok(total_dst_size)
             }
 
             // Catch-all for incremental types (Bsdiff, Brotli, etc.) or unknown future types
@@ -1212,7 +1716,7 @@ impl<'a> Extractor<'a> {
                 bail!(
                     "Operation type {} is not supported for full extraction in partition '{}'.",
                     type_name,
-                    partition_name
+                    ctx.part_name
                 )
             }
         }
@@ -1224,6 +1728,7 @@ impl<'a> Extractor<'a> {
         dst_extents: &mut [&mut [u8]],
         block_size: usize,
         simd: CpuSimd,
+        allow_nt: bool,
     ) -> Result<()> {
         let dst_len = dst_extents.iter().map(|e| e.len()).sum::<usize>();
 
@@ -1258,24 +1763,30 @@ impl<'a> Extractor<'a> {
             return Ok(());
         }
 
-        // BUFFERED PATH: Multi-extent using thread local 1MB buffer for optimal SIMD triggers
+        // BUFFERED PATH: Multi-extent using thread-local 1MB buffer; fill buffer completely
+        // before flushing so SIMD non-temporal streaming can trigger when `allow_nt` is true.
         let mut total_read = 0usize;
-        let mut writer = ExtentsWriter::new(dst_extents, simd);
+        let mut writer = ExtentsWriter::new(dst_extents, simd, allow_nt);
 
         COPY_BUFFER.with(|buf_cell| {
             let mut buf = buf_cell.borrow_mut();
             loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        writer
-                            .write_all(&buf[..n])
-                            .context("failed to write to ExtentsWriter")?;
-                        total_read += n;
+                let mut filled = 0usize;
+                while filled < buf.len() {
+                    match reader.read(&mut buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e).context("failed to read from decompressor"),
                     }
-                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e).context("failed to read from decompressor"),
                 }
+                if filled == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..filled])
+                    .context("failed to write to ExtentsWriter")?;
+                total_read += filled;
             }
             Ok::<(), anyhow::Error>(())
         })?;
@@ -1295,6 +1806,7 @@ impl<'a> Extractor<'a> {
         block_size: usize,
         total_dst_size: usize,
         simd: CpuSimd,
+        allow_nt: bool,
     ) -> Result<()> {
         let bytes_read = data.len();
 
@@ -1310,9 +1822,8 @@ impl<'a> Extractor<'a> {
             let dst = &mut dst_extents[0];
             let target = &mut dst[..bytes_read];
 
-            // Large write-once buffers: avoid cache pollution
-            if bytes_read >= 1024 * 1024 {
-                simd_copy_large(simd, data, target);
+            if allow_nt && bytes_read >= NT_THRESHOLD {
+                simd_copy_large(simd, data, target, true);
             } else {
                 target.copy_from_slice(data);
             }
@@ -1321,7 +1832,7 @@ impl<'a> Extractor<'a> {
         }
 
         // GENERIC PATH: multiple extents
-        let written = ExtentsWriter::new(dst_extents, simd)
+        let written = ExtentsWriter::new(dst_extents, simd, allow_nt)
             .write(data)
             .context("failed to write to buffer")?;
 
@@ -1333,37 +1844,95 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
-    fn open_payload_file(&self, path_str: &str) -> Result<PayloadSource> {
+    #[cfg(feature = "remote")]
+    fn fetch_remote_manifest_with_client(
+        &self,
+        url: &str,
+        client: reqwest::blocking::Client,
+        base_offset: u64,
+    ) -> Result<PayloadSource> {
+        let spinner = indicatif::ProgressBar::new_spinner();
+        spinner.set_style(
+            indicatif::ProgressStyle::with_template("{spinner:.cyan.bold} {msg}").unwrap(),
+        );
+        spinner.enable_steady_tick(std::time::Duration::from_millis(69));
+        spinner.set_message("Reading payload headers...");
+
+        let header = crate::remote::fetch_http_chunk(&client, url, base_offset, 24, &spinner, 24)?;
+        let manifest_buf =
+            Self::download_remote_manifest(&client, url, base_offset, &header, &spinner)?;
+        spinner.finish_and_clear();
+
+        Ok(PayloadSource::Remote {
+            manifest_buf,
+            url: url.to_string(),
+            payload_base_offset: base_offset,
+            client,
+        })
+    }
+
+    #[cfg(feature = "remote")]
+    fn download_remote_manifest(
+        client: &reqwest::blocking::Client,
+        url: &str,
+        base_offset: u64,
+        header: &[u8],
+        spinner: &indicatif::ProgressBar,
+    ) -> Result<Vec<u8>> {
+        ensure!(header.len() >= 24, "Remote header too short");
+        let file_format_version = u64::from_be_bytes(*header[4..12].first_chunk().unwrap());
+        let manifest_size = u64::from_be_bytes(*header[12..20].first_chunk().unwrap());
+
+        // Max manifest size is 256 MiB; anything larger is corrupted or malicious
+        anyhow::ensure!(
+            manifest_size <= 256 * 1024 * 1024,
+            "Server sent impossible manifest size ({} bytes), The connection is corrupt or malicious!",
+            manifest_size
+        );
+
+        let (header_size, sig_size) = if file_format_version >= 2 {
+            (
+                24,
+                u32::from_be_bytes(*header[20..24].first_chunk().unwrap()) as usize,
+            )
+        } else {
+            (20, 0)
+        };
+
+        let total_metadata_size = header_size + manifest_size as usize + sig_size;
+
+        spinner.set_length(total_metadata_size as u64);
+        spinner.set_style(
+            indicatif::ProgressStyle::with_template("{spinner:.cyan.bold} {msg} [{bar:30.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})")
+                .unwrap()
+                .progress_chars("=> "),
+        );
+        spinner.set_message("Downloading Android manifest...");
+
+        crate::remote::fetch_http_chunk(
+            client,
+            url,
+            base_offset,
+            total_metadata_size,
+            spinner,
+            total_metadata_size,
+        )
+    }
+
+    fn open_payload_file(
+        &self,
+        path_str: &str,
+        need_metadata: bool,
+    ) -> Result<(PayloadSource, Option<HashMap<String, String>>)> {
         use sysinfo::System;
         use tempfile::NamedTempFile;
 
-        // HTTP remote reader logic here
+        // HTTP remote reader logic here (single Client + single CachingHttpReader + single ZipArchive)
         if path_str.starts_with("http://") || path_str.starts_with("https://") {
             #[cfg(feature = "remote")]
             {
-                let builder = reqwest::blocking::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(15))
-                    .pool_max_idle_per_host(32)
-                    .tcp_nodelay(true)
-                    .tcp_keepalive(std::time::Duration::from_secs(5))
-                    .user_agent(concat!("otaripper/", env!("CARGO_PKG_VERSION")));
+                let client = crate::remote::build_http_client()?;
 
-                #[cfg(not(target_os = "android"))]
-                let builder = {
-                    // Check for build.prop (Android compatibility under Linux) and resolv.conf (Linux).
-                    // Windows lacks resolv.conf and uses Hickory.
-                    let is_android = std::path::Path::new("/system/build.prop").exists();
-                    let has_resolv_conf = std::path::Path::new("/etc/resolv.conf").exists();
-                    let is_windows = cfg!(target_os = "windows");
-
-                    // Only use Hickory if we are NOT on Android, and we either have resolv.conf or we are on Windows
-                    let use_hickory = !is_android && (has_resolv_conf || is_windows);
-                    builder.hickory_dns(use_hickory)
-                };
-
-                let client = builder.build().context("Failed to build HTTP client")?;
-
-                // Initialize a spinner for the initial setup phase
                 let spinner = indicatif::ProgressBar::new_spinner();
                 spinner.set_style(
                     indicatif::ProgressStyle::with_template("{spinner:.cyan.bold} {msg}").unwrap(),
@@ -1373,7 +1942,6 @@ impl<'a> Extractor<'a> {
                 let mut reader =
                     crate::remote::CachingHttpReader::new(client.clone(), path_str, &spinner)?;
 
-                // revert to a simple spinner for parsing (exact bytes are unknown here)
                 spinner.set_style(
                     indicatif::ProgressStyle::with_template("{spinner:.cyan.bold} {msg}").unwrap(),
                 );
@@ -1386,9 +1954,13 @@ impl<'a> Extractor<'a> {
                 reader.seek(std::io::SeekFrom::Start(0))?;
 
                 let mut base_offset = 0;
+                let mut metadata = None;
                 if &magic == b"PK\x03\x04" {
                     spinner.set_message("Locating payload.bin inside remote ZIP...");
                     let mut archive = ZipArchive::new(&mut reader)?;
+                    if need_metadata {
+                        metadata = crate::cmd::metadata::extract_metadata_from_zip(&mut archive);
+                    }
                     let zipfile = archive
                         .by_name("payload.bin")
                         .context("Your ZIP URL does not contain payload.bin")?;
@@ -1402,60 +1974,29 @@ impl<'a> Extractor<'a> {
                 let mut header = [0u8; 24];
                 reader.read_exact(&mut header)?;
 
-                let file_format_version = u64::from_be_bytes(*header[4..12].first_chunk().unwrap());
-                let manifest_size = u64::from_be_bytes(*header[12..20].first_chunk().unwrap());
-
-                // prevent exabyte OOM panics from malicious servers sending garbage data
-                // max manifest size is 256MB, anything larger is mathematically a rogue server
-                anyhow::ensure!(
-                    manifest_size <= 256 * 1024 * 1024,
-                    "Server sent impossible manifest size ({} bytes), The connection is corrupt or malicious!",
-                    manifest_size
-                );
-
-                let (header_size, sig_size) = if file_format_version >= 2 {
-                    (
-                        24,
-                        u32::from_be_bytes(*header[20..24].first_chunk().unwrap()) as usize,
-                    )
-                } else {
-                    (20, 0)
-                };
-
-                let total_metadata_size = header_size + manifest_size as usize + sig_size;
-
-                // change the spinner into a real little progress bar for the manifest download!
-                spinner.set_length(total_metadata_size as u64);
-                spinner.set_style(
-                    indicatif::ProgressStyle::with_template("{spinner:.cyan.bold} {msg} [{bar:30.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})")
-                        .unwrap()
-                        .progress_chars("=> ")
-                );
-                spinner.set_message("Downloading Android manifest...");
-
-                // fetch the manifest in one fast, persistent connection
-                let manifest_buf = crate::remote::fetch_http_chunk(
+                let manifest_buf = Self::download_remote_manifest(
                     &client,
                     path_str,
                     base_offset,
-                    total_metadata_size,
+                    &header,
                     &spinner,
-                    total_metadata_size,
                 )?;
-
-                // vanish the initialization spinner entirely so the normal extraction bars can cleanly show up
                 spinner.finish_and_clear();
 
-                return Ok(PayloadSource::Remote {
-                    manifest_buf,
-                    url: path_str.to_string(),
-                    payload_base_offset: base_offset,
-                    client,
-                });
+                return Ok((
+                    PayloadSource::Remote {
+                        manifest_buf,
+                        url: path_str.to_string(),
+                        payload_base_offset: base_offset,
+                        client,
+                    },
+                    metadata,
+                ));
             }
 
             #[cfg(not(feature = "remote"))]
             {
+                let _ = need_metadata;
                 anyhow::bail!(
                     "HTTP streaming is disabled! as this is a Lite build to save binary space\n\
                     To extract directly from URL, please use the full version of otaripper."
@@ -1467,9 +2008,10 @@ impl<'a> Extractor<'a> {
         // 1. Open the file and peek magic bytes to identify format
         let mut file = File::open(path)
             .with_context(|| format!("unable to open file for reading: {path:?}"))?;
-        // Linux-only sequential read hint
+
+        // Linux-only sequential read hint only for full-archive extraction
         #[cfg(target_os = "linux")]
-        {
+        if self.cmd.partitions.is_empty() {
             use std::os::unix::io::AsRawFd;
 
             if let Ok(meta) = file.metadata() {
@@ -1490,15 +2032,25 @@ impl<'a> Extractor<'a> {
 
         // 2. CASE: ZIP archive (PK\x03\x04)
         if &magic == b"PK\x03\x04" {
-            let mut archive = ZipArchive::new(&file)
+            let buffered_file = BufReader::with_capacity(256 * 1024, &file);
+            let mut archive = ZipArchive::new(buffered_file)
                 .context("File has ZIP magic but is not a valid ZIP archive")?;
+
+            let metadata = if need_metadata {
+                crate::cmd::metadata::extract_metadata_from_zip(&mut archive)
+            } else {
+                None
+            };
 
             if let Ok(mut zipfile) = archive.by_name("payload.bin") {
                 if zipfile.compression() == zip::CompressionMethod::Stored {
                     let base_offset = zipfile.data_start().ok_or_else(|| anyhow::anyhow!("Failed to determine the starting byte offset of payload.bin inside the ZIP"))?;
                     // SAFETY: Read-only mapping of an input archive opened exclusively for reading.
                     let mmap = unsafe { Mmap::map(&file) }.context("failed to mmap zip file")?;
-                    return Ok(PayloadSource::MappedOffset(mmap, base_offset as usize));
+                    return Ok((
+                        PayloadSource::MappedOffset(mmap, base_offset as usize),
+                        metadata,
+                    ));
                 }
 
                 let payload_size = zipfile.size();
@@ -1530,18 +2082,19 @@ impl<'a> Extractor<'a> {
                     }
                     .context("Failed to create temporary file for payload extraction")?;
 
-                    // Stream directly from ZIP to Disk
-                    io::copy(&mut zipfile, &mut temp_file.as_file())
-                        .context("Failed to stream payload.bin from ZIP to disk")?;
+                    // Stream via 1 MiB BufWriter to avoid 8 KiB write() syscalls and omit fsync
+                    {
+                        let mut writer = BufWriter::with_capacity(1024 * 1024, temp_file.as_file());
+                        io::copy(&mut zipfile, &mut writer)
+                            .context("Failed to stream payload.bin from ZIP to disk")?;
+                        writer.flush()?;
+                    }
 
-                    // SYNC: Ensure data is physically committed before mapping for correctness
-                    temp_file.as_file().sync_all()?;
-
-                    // SAFETY: Read-only mapping of our private temp file after sync_all; no external writers.
+                    // SAFETY: Read-only mapping of our private temp file after flush; unified page cache makes writes immediately visible.
                     let mmap = unsafe { Mmap::map(temp_file.as_file()) }
                         .context("Failed to mmap streamed payload")?;
 
-                    return Ok(PayloadSource::Temp(mmap, temp_file));
+                    return Ok((PayloadSource::Temp(mmap, temp_file), metadata));
                 }
 
                 // RAM PATH: Small enough to fit comfortably in memory
@@ -1549,7 +2102,7 @@ impl<'a> Extractor<'a> {
                 zipfile
                     .read_to_end(&mut buffer)
                     .context("Failed to read payload.bin from ZIP into RAM")?;
-                return Ok(PayloadSource::Owned(buffer));
+                return Ok((PayloadSource::Owned(buffer), metadata));
             }
         }
 
@@ -1558,7 +2111,7 @@ impl<'a> Extractor<'a> {
         let mmap = unsafe { Mmap::map(&file) }
             .with_context(|| format!("failed to mmap raw payload file: {path:?}"))?;
 
-        Ok(PayloadSource::Mapped(mmap))
+        Ok((PayloadSource::Mapped(mmap), None))
     }
 
     fn open_partition_file(
@@ -1575,7 +2128,6 @@ impl<'a> Extractor<'a> {
         let filename = Path::new(&update.partition_name).with_extension("img");
         let path: PathBuf = partition_dir.as_ref().join(filename);
 
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mmap = {
             let mut opts = OpenOptions::new();
             opts.read(true).write(true).create_new(true);
@@ -1591,20 +2143,23 @@ impl<'a> Extractor<'a> {
                 .open(&path)
                 .with_context(|| format!("unable to open file for writing: {path:?}"))?;
 
-            // Linux-only optimization: Pre-allocate physical disk blocks
-            // this prevents sparse file fragmentation and eliminates filesystem lock
-            // contention when dozens of threads are writing randomly.
+            // Linux-only optimization: fast extent pre-allocation via fallocate(2) directly
+            // (avoids glibc posix_fallocate's silent single-threaded zero-fill stall on exFAT/FUSE).
             #[cfg(target_os = "linux")]
-            {
+            if partition_len > 0 {
                 use std::os::unix::io::AsRawFd;
+                let fd = file.as_raw_fd();
                 // SAFETY: fd is a valid open file descriptor owned by `file` for this scope.
-                unsafe {
-                    let fd = file.as_raw_fd();
-                    let ret = libc::posix_fallocate(fd, 0, partition_len as libc::off_t);
-                    if ret != 0 {
+                let ret = unsafe { libc::fallocate(fd, 0, 0, partition_len as libc::off_t) };
+                if ret != 0 {
+                    let err = io::Error::last_os_error();
+                    if !matches!(
+                        err.raw_os_error(),
+                        Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+                    ) {
                         eprintln!(
-                            "Warning: posix_fallocate failed (code {}), Extraction continues but may be fragmented",
-                            ret
+                            "Warning: fallocate failed ({}), extraction continues but may be fragmented",
+                            err
                         );
                     }
                 }
@@ -1613,18 +2168,8 @@ impl<'a> Extractor<'a> {
             file.set_len(partition_len)?;
 
             // SAFETY: File is newly created with create_new(true) and pre-sized to partition_len.
-            let mmap_mut = unsafe { MmapMut::map_mut(&file) }
-                .with_context(|| format!("failed to mmap file: {path:?}"))?;
-
-            // Linux-only sequential access hint (clean memmap2 API)
-            #[cfg(target_os = "linux")]
-            {
-                if let Err(e) = mmap_mut.advise(memmap2::Advice::Sequential) {
-                    // We use eprintln for a simple warning that doesn't stop extraction
-                    eprintln!("Warning: Failed to set sequential readahead hint: {}", e);
-                }
-            }
-            mmap_mut
+            unsafe { MmapMut::map_mut(&file) }
+                .with_context(|| format!("failed to mmap file: {path:?}"))?
         };
 
         let partition = Arc::new(mmap);
@@ -1683,42 +2228,41 @@ impl<'a> Extractor<'a> {
         Ok(data)
     }
 
-    /// Extracts destination extents as (pointer, length) pairs — safe for concurrent use.
-    fn extract_dst_extents_raw(
+    /// Bounds-checks a single destination extent and returns its `(ptr, len)` pair.
+    #[inline]
+    fn checked_extent_ptr(
         &self,
-        op: &InstallOperation,
+        extent: &crate::proto::chromeos_update_engine::Extent,
         base_ptr: *mut u8,
         partition_len: usize,
         block_size: usize,
-    ) -> Result<Vec<(*mut u8, usize)>> {
-        let mut out = Vec::with_capacity(op.dst_extents.len());
-        for extent in &op.dst_extents {
-            let start_block = extent.start_block.context("missing start_block")? as usize;
-            let num_blocks = extent.num_blocks.context("missing num_blocks")? as usize;
+    ) -> Result<(*mut u8, usize)> {
+        let start_block = extent.start_block.context("missing start_block")? as usize;
+        let num_blocks = extent.num_blocks.context("missing num_blocks")? as usize;
 
-            let start = start_block
-                .checked_mul(block_size)
-                .context("start_block * block_size overflows")?;
-            let len = num_blocks
-                .checked_mul(block_size)
-                .context("num_blocks * block_size overflows")?;
+        let start = start_block
+            .checked_mul(block_size)
+            .context("start_block * block_size overflows")?;
+        let len = num_blocks
+            .checked_mul(block_size)
+            .context("num_blocks * block_size overflows")?;
 
-            ensure!(len != 0, "extent length cannot be zero");
+        ensure!(len != 0, "extent length cannot be zero");
+        ensure!(
+            start
+                .checked_add(len)
+                .is_some_and(|end| end <= partition_len),
+            "extent {}..{} exceeds partition size {}",
+            start,
+            start.saturating_add(len),
+            partition_len
+        );
 
-            ensure!(
-                start + len <= partition_len,
-                "extent {}..{} exceeds partition size {}",
-                start,
-                start + len,
-                partition_len
-            );
-
-            // SAFETY: start + len <= partition_len is verified above, so base_ptr.add(start) stays within the mmap allocation.
-            let ptr = unsafe { base_ptr.add(start) };
-            out.push((ptr, len));
-        }
-        Ok(out)
+        // SAFETY: start + len <= partition_len is verified above, so base_ptr.add(start) stays within the mmap allocation.
+        let ptr = unsafe { base_ptr.add(start) };
+        Ok((ptr, len))
     }
+
     // Same as verify_sha256, but returns the computed digest on success so it can be reused.
     fn verify_sha256_returning(&self, data: &[u8], exp_hash: &[u8]) -> Result<[u8; 32]> {
         let got = digest(&SHA256, data);
@@ -1739,11 +2283,52 @@ impl<'a> Extractor<'a> {
     }
 
     /// Validates that all dst_extents across all InstallOperations are non-overlapping.
-    /// Implementation uses an O(n log n) sorted interval sweep.
-    /// This is acceptable because extents per partition are typically small.
-    fn validate_non_overlapping_extents(&self, operations: &[InstallOperation]) -> Result<()> {
-        // Heuristic: Most operations have 1-2 extents. Pre-allocating 20% more than ops
-        // minimizes reallocations without wasting significant memory.
+    /// Fast-path checks monotonic ordering in O(N) without sorting; falls back to
+    /// O(N log N) sorted interval sweep only when out-of-order extents are encountered.
+    fn validate_non_overlapping_extents(
+        &self,
+        operations: &[InstallOperation],
+        block_size: usize,
+        partition_len: usize,
+    ) -> Result<ExtentLayout> {
+        let mut op_end_bytes = Vec::with_capacity(operations.len());
+        let mut prev_end = 0u64;
+        let mut monotonic = true;
+
+        for op in operations {
+            for e in &op.dst_extents {
+                let start = e.start_block.context("missing start_block")?;
+                let num = e.num_blocks.context("missing num_blocks")?;
+                let end = start.checked_add(num).context("extent end overflows u64")?;
+
+                if num == 0 {
+                    continue;
+                }
+
+                if monotonic {
+                    if start >= prev_end {
+                        prev_end = end;
+                    } else {
+                        monotonic = false;
+                    }
+                }
+            }
+
+            if monotonic {
+                let end_bytes = (prev_end as u128)
+                    .checked_mul(block_size as u128)
+                    .context("extent end overflows bytes")?;
+                let end_usize = usize::try_from(end_bytes.min(partition_len as u128))
+                    .context("extent end overflows usize")?;
+                op_end_bytes.push(end_usize);
+            }
+        }
+
+        if monotonic {
+            return Ok(ExtentLayout::Monotonic(op_end_bytes));
+        }
+
+        // Slow path: out-of-order extents detected, run full O(N log N) interval sweep
         let mut extents: Vec<(u64, u64)> =
             Vec::with_capacity(operations.len() + (operations.len() / 5));
 
@@ -1751,26 +2336,17 @@ impl<'a> Extractor<'a> {
             for e in &op.dst_extents {
                 let start = e.start_block.context("missing start_block")?;
                 let num = e.num_blocks.context("missing num_blocks")?;
-
                 let end = start.checked_add(num).context("extent end overflows u64")?;
-
-                // Zero-length extents are allowed but irrelevant
-                if num == 0 {
-                    continue;
+                if num > 0 {
+                    extents.push((start, end));
                 }
-
-                extents.push((start, end));
             }
         }
 
-        // trivial success
         if extents.len() <= 1 {
-            return Ok(());
+            return Ok(ExtentLayout::NonMonotonic);
         }
 
-        // -------------------------
-        // O(N log N) INTERVAL CHECK
-        // -------------------------
         extents.sort_unstable_by_key(|(s, _)| *s);
 
         for w in extents.windows(2) {
@@ -1785,7 +2361,7 @@ impl<'a> Extractor<'a> {
             );
         }
 
-        Ok(())
+        Ok(ExtentLayout::NonMonotonic)
     }
 
     fn create_partition_dir(
@@ -1989,5 +2565,133 @@ mod tests {
 
         let mut decompressed = Vec::new();
         assert!(std::io::Read::read_to_end(&mut decoder, &mut decompressed).is_err());
+    }
+
+    #[test]
+    fn test_zstd_bulk_decompressor_reused() {
+        let payloads = [
+            b"First payload chunk with enough bytes to verify reuse".as_slice(),
+            b"Second chunk!".as_slice(),
+        ];
+        ZSTD_DECOMPRESSOR.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let dec = opt.insert(zstd::bulk::Decompressor::new().unwrap());
+            let mut dst = vec![0xAAu8; 4096];
+            for orig in payloads {
+                let comp = zstd::encode_all(orig, 3).unwrap();
+                let n = dec.decompress_to_buffer(&comp, &mut dst).unwrap();
+                dst[n..].fill(0);
+                assert_eq!(&dst[..orig.len()], orig);
+                assert!(dst[orig.len()..].iter().all(|&b| b == 0));
+            }
+        });
+    }
+
+    #[test]
+    fn test_validate_extents_monotonic_and_overlap() {
+        use crate::proto::chromeos_update_engine::Extent;
+        let cmd = crate::cmd::Cmd {
+            subcmd: None,
+            list: false,
+            threads: None,
+            output_dir: None,
+            partitions: vec![],
+            no_verify: false,
+            strict: false,
+            print_hash: false,
+            sanity: false,
+            stats: false,
+            no_open: true,
+            positional_payload: None,
+            quiet: true,
+        };
+        let ext = Extractor { cmd: &cmd };
+        let make_op = |start, num| InstallOperation {
+            r#type: Type::Replace as i32,
+            dst_extents: vec![Extent {
+                start_block: Some(start),
+                num_blocks: Some(num),
+            }],
+            ..Default::default()
+        };
+
+        // Monotonic with a gap (0..2, then 4..6)
+        let ops = vec![make_op(0, 2), make_op(4, 2)];
+        match ext
+            .validate_non_overlapping_extents(&ops, 4096, 6 * 4096)
+            .unwrap()
+        {
+            ExtentLayout::Monotonic(ends) => assert_eq!(ends, vec![2 * 4096, 6 * 4096]),
+            ExtentLayout::NonMonotonic => panic!("expected Monotonic"),
+        }
+
+        // Out-of-order but non-overlapping
+        let out_of_order = vec![make_op(4, 2), make_op(0, 2)];
+        assert!(matches!(
+            ext.validate_non_overlapping_extents(&out_of_order, 4096, 6 * 4096)
+                .unwrap(),
+            ExtentLayout::NonMonotonic
+        ));
+
+        // Overlapping must error
+        let overlapping = vec![make_op(4, 3), make_op(0, 5)];
+        assert!(
+            ext.validate_non_overlapping_extents(&overlapping, 4096, 8 * 4096)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_incremental_hash_matches_full_sha256() {
+        let mut data = vec![0u8; 16384];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) % 251) as u8;
+        }
+        // Simulate gap of zeros between op 0 (0..4096) and op 1 (8192..16384)
+        data[4096..8192].fill(0);
+
+        let op_end_bytes = vec![4096usize, 16384usize];
+        let inc = IncrementalHasher {
+            state: Mutex::new(IncrementalHasherState {
+                context: DigestContext::new(&SHA256),
+                next_op: 0,
+                hashed_up_to: 0,
+            }),
+            completed: vec![AtomicBool::new(false), AtomicBool::new(false)],
+            op_end_bytes,
+        };
+
+        // Complete op 1 BEFORE op 0 (out-of-order worker completion)
+        inc.completed[1].store(true, Ordering::Release);
+        {
+            let mut g = inc.state.lock().unwrap();
+            while g.next_op < inc.completed.len()
+                && inc.completed[g.next_op].load(Ordering::Acquire)
+            {
+                g.next_op += 1;
+            }
+            assert_eq!(g.next_op, 0);
+            assert_eq!(g.hashed_up_to, 0);
+        }
+
+        // Now op 0 finishes -> advances all the way through op 1
+        inc.completed[0].store(true, Ordering::Release);
+        let inc_digest = {
+            let mut g = inc.state.lock().unwrap();
+            while g.next_op < inc.completed.len()
+                && inc.completed[g.next_op].load(Ordering::Acquire)
+            {
+                g.next_op += 1;
+            }
+            let target = inc.op_end_bytes[g.next_op - 1];
+            let start = g.hashed_up_to;
+            g.context.update(&data[start..target]);
+            g.hashed_up_to = target;
+            assert_eq!(g.hashed_up_to, data.len());
+            std::mem::replace(&mut g.context, DigestContext::new(&SHA256)).finish()
+        };
+
+        let full_digest = digest(&SHA256, &data);
+        assert_eq!(inc_digest.as_ref(), full_digest.as_ref());
     }
 }
