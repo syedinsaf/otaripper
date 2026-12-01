@@ -10,14 +10,21 @@ license = "Apache-2.0"
 keywords = ["android", "ota", "cli", "payload", "aosp"]
 categories = ["command-line-utilities"]
 readme = "README.md"
+exclude = [
+  ".cargo/",
+  ".github/",
+  ".gitignore",
+  "build.ps1",
+  "build.sh",
+  "output/",
+]
 
 [dependencies]
 anyhow = "1.0.104"
 bzip2 = "0.6.1"
-reqwest = { version = "0.12.9", default-features = false, features = [
+reqwest = { version = ">=0.12.9, <0.13", default-features = false, features = [
   "blocking",
   "rustls-tls-webpki-roots",
-  "hickory-dns",
 ], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
@@ -43,16 +50,34 @@ zip = { version = "9.5.1", default-features = false, features = [
   "bzip2",
   "zstd",
 ] }
+
+# Linux-only: posix_fadvise / posix_fallocate optimizations
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.189"
 
 # Compatibility: Static liblzma only on musl to avoid glibc x86-64-v4 issues
 [target.'cfg(target_env = "musl")'.dependencies]
 liblzma = { version = "0.4.8", features = ["static"] }
 
+# Android bypasses hickory-dns at runtime; only compile it on non-Android targets
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = ">=0.12.9, <0.13", default-features = false, features = [
+  "hickory-dns",
+], optional = true }
+
 
 [features]
 default = ["remote"]
 remote = ["dep:reqwest"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[lints.cargo]
+unused_dependencies = "warn"
 
 [profile.release]
 opt-level = 3

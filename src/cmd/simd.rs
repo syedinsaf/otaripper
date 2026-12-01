@@ -163,6 +163,7 @@ pub(crate) fn simd_copy_large(simd: CpuSimd, src: &[u8], dst: &mut [u8]) {
 #[inline(always)]
 fn simd_copy_chunk(simd: CpuSimd, src: &[u8], dst: &mut [u8]) {
     match simd {
+        // SAFETY: CpuSimd::Avx512 is only constructed when avx512f+avx512bw are detected at runtime.
         CpuSimd::Avx512 => unsafe {
             if src.len() >= NT_THRESHOLD {
                 simd_copy_avx512_stream(src, dst);
@@ -170,6 +171,7 @@ fn simd_copy_chunk(simd: CpuSimd, src: &[u8], dst: &mut [u8]) {
                 simd_copy_avx512(src, dst);
             }
         },
+        // SAFETY: CpuSimd::Avx2 is only constructed when avx2 is detected at runtime.
         CpuSimd::Avx2 => unsafe {
             if src.len() >= NT_THRESHOLD {
                 simd_copy_avx2_stream(src, dst);
@@ -177,6 +179,7 @@ fn simd_copy_chunk(simd: CpuSimd, src: &[u8], dst: &mut [u8]) {
                 simd_copy_avx2(src, dst);
             }
         },
+        // SAFETY: CpuSimd::Sse2 is only constructed when sse2 is detected at runtime.
         CpuSimd::Sse2 => unsafe { simd_copy_sse2(src, dst) },
         CpuSimd::None => dst.copy_from_slice(src),
     }
@@ -193,8 +196,11 @@ pub(crate) fn is_all_zero_with_simd(simd: CpuSimd, data: &[u8]) -> bool {
     cfg_select! {
         target_arch = "x86_64" => {
             match simd {
+                // SAFETY: Each CpuSimd variant is gated on runtime CPU feature detection.
                 CpuSimd::Avx512 => unsafe { is_all_zero_avx512(data) },
+                // SAFETY: CpuSimd::Avx2 is gated on runtime avx2 feature detection.
                 CpuSimd::Avx2 => unsafe { is_all_zero_avx2(data) },
+                // SAFETY: CpuSimd::Sse2 is gated on runtime sse2 feature detection.
                 CpuSimd::Sse2 => unsafe { is_all_zero_sse2(data) },
                 CpuSimd::None => data.iter().all(|&b| b == 0),
             }
@@ -219,6 +225,7 @@ unsafe fn simd_copy_avx512(src: &[u8], dst: &mut [u8]) {
     let simd_end = len.saturating_sub(63);
 
     while i < simd_end {
+        // SAFETY: i < len.saturating_sub(63) guarantees 64 readable/writable bytes at i; unaligned load/store.
         unsafe {
             let data = _mm512_loadu_si512(src_ptr.add(i) as *const __m512i);
             _mm512_storeu_si512(dst_ptr.add(i) as *mut __m512i, data);
@@ -237,6 +244,7 @@ unsafe fn simd_copy_avx512(src: &[u8], dst: &mut [u8]) {
 #[target_feature(enable = "avx512f")]
 unsafe fn simd_copy_avx512_stream(src: &[u8], dst: &mut [u8]) {
     if src.len() < NT_THRESHOLD {
+        // SAFETY: Caller guarantees avx512f (and avx512bw via CpuSimd::Avx512); slices are valid.
         unsafe {
             return simd_copy_avx512(src, dst);
         }
@@ -257,6 +265,7 @@ unsafe fn simd_copy_avx512_stream(src: &[u8], dst: &mut [u8]) {
     let mut i = head;
     let simd_end = head + ((src.len() - head) & !63);
     while i < simd_end {
+        // SAFETY: i is in head..simd_end so 64 bytes are in bounds, and dst_ptr.add(i) is 64-byte aligned.
         unsafe {
             let data = _mm512_loadu_si512(src_ptr.add(i) as *const __m512i);
             _mm512_stream_si512(dst_ptr.add(i) as *mut __m512i, data);
@@ -283,6 +292,7 @@ unsafe fn simd_copy_avx2(src: &[u8], dst: &mut [u8]) {
     let simd_end = src.len().saturating_sub(31);
 
     while i < simd_end {
+        // SAFETY: i < len.saturating_sub(31) guarantees 32 readable/writable bytes at i; unaligned load/store.
         unsafe {
             let data = _mm256_loadu_si256(src_ptr.add(i) as *const __m256i);
             _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, data);
@@ -302,6 +312,7 @@ unsafe fn simd_copy_avx2(src: &[u8], dst: &mut [u8]) {
 #[inline]
 unsafe fn simd_copy_avx2_stream(src: &[u8], dst: &mut [u8]) {
     if src.len() < NT_THRESHOLD {
+        // SAFETY: Caller guarantees avx2 is supported; slices are valid.
         unsafe {
             return simd_copy_avx2(src, dst);
         }
@@ -322,6 +333,7 @@ unsafe fn simd_copy_avx2_stream(src: &[u8], dst: &mut [u8]) {
     let mut i = head;
     let simd_end = head + ((src.len() - head) & !31);
     while i < simd_end {
+        // SAFETY: i is in head..simd_end so 32 bytes are in bounds, and dst_ptr.add(i) is 32-byte aligned.
         unsafe {
             let data = _mm256_loadu_si256(src_ptr.add(i) as *const __m256i);
             _mm256_stream_si256(dst_ptr.add(i) as *mut __m256i, data);
@@ -348,6 +360,7 @@ unsafe fn simd_copy_sse2(src: &[u8], dst: &mut [u8]) {
     let simd_end = src.len().saturating_sub(15);
 
     while i < simd_end {
+        // SAFETY: i < len.saturating_sub(15) guarantees 16 readable/writable bytes at i; unaligned load/store.
         unsafe {
             let data = _mm_loadu_si128(src_ptr.add(i) as *const __m128i);
             _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, data);
@@ -370,6 +383,7 @@ unsafe fn is_all_zero_avx512(data: &[u8]) -> bool {
     let simd_end = data.len().saturating_sub(63);
 
     while i < simd_end {
+        // SAFETY: i < data.len().saturating_sub(63) guarantees 64 readable bytes at i.
         unsafe {
             let chunk = _mm512_loadu_si512(ptr.add(i) as *const __m512i);
 
@@ -391,6 +405,7 @@ unsafe fn is_all_zero_avx2(data: &[u8]) -> bool {
     let simd_end = data.len().saturating_sub(31);
 
     while i < simd_end {
+        // SAFETY: i < data.len().saturating_sub(31) guarantees 32 readable bytes at i.
         unsafe {
             let chunk = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
 
@@ -412,6 +427,7 @@ unsafe fn is_all_zero_sse2(data: &[u8]) -> bool {
     let simd_end = data.len().saturating_sub(15);
 
     while i < simd_end {
+        // SAFETY: i < data.len().saturating_sub(15) guarantees 16 readable bytes at i.
         unsafe {
             let chunk = _mm_loadu_si128(ptr.add(i) as *const __m128i);
             let zero = _mm_setzero_si128();

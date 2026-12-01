@@ -67,6 +67,7 @@ struct PartitionPtr(*mut u8);
 // - validate_non_overlapping_extents guarantees no aliasing
 // - rayon::scope prevents threads from outliving the mmap
 unsafe impl Send for PartitionPtr {}
+// SAFETY: Same invariants as Send; threads only access disjoint extents.
 unsafe impl Sync for PartitionPtr {}
 
 #[derive(Clone)]
@@ -1147,6 +1148,8 @@ impl<'a> Extractor<'a> {
         let mut dst_extents = Vec::with_capacity(raw_extents.len());
 
         for (ptr, len) in raw_extents {
+            // SAFETY: extract_dst_extents_raw bounds-checked ptr..ptr+len inside the mmap,
+            // and validate_non_overlapping_extents proved all worker extents are disjoint.
             dst_extents.push(unsafe { slice::from_raw_parts_mut(ptr, len) });
         }
 
@@ -1338,26 +1341,27 @@ impl<'a> Extractor<'a> {
         if path_str.starts_with("http://") || path_str.starts_with("https://") {
             #[cfg(feature = "remote")]
             {
-                // safely detect if we are on Android or not
-                // we will check for build.prop (Android) and resolv.conf (Linux)
-                let is_android = std::path::Path::new("/system/build.prop").exists();
-                let has_resolv_conf = std::path::Path::new("/etc/resolv.conf").exists();
-
-                // compile time detect Windows (which lacks resolv.conf but should use Hickory)
-                let is_windows = cfg!(target_os = "windows");
-
-                // Only use Hickory if we are NOT on Android, and we either have resolv.conf or we are on Windows
-                let use_hickory = !is_android && (has_resolv_conf || is_windows);
-
-                let client = reqwest::blocking::Client::builder()
+                let builder = reqwest::blocking::Client::builder()
                     .connect_timeout(std::time::Duration::from_secs(15))
                     .pool_max_idle_per_host(32)
                     .tcp_nodelay(true)
                     .tcp_keepalive(std::time::Duration::from_secs(5))
-                    .user_agent(concat!("otaripper/", env!("CARGO_PKG_VERSION")))
-                    .hickory_dns(use_hickory)
-                    .build()
-                    .context("Failed to build HTTP client")?;
+                    .user_agent(concat!("otaripper/", env!("CARGO_PKG_VERSION")));
+
+                #[cfg(not(target_os = "android"))]
+                let builder = {
+                    // Check for build.prop (Android compatibility under Linux) and resolv.conf (Linux).
+                    // Windows lacks resolv.conf and uses Hickory.
+                    let is_android = std::path::Path::new("/system/build.prop").exists();
+                    let has_resolv_conf = std::path::Path::new("/etc/resolv.conf").exists();
+                    let is_windows = cfg!(target_os = "windows");
+
+                    // Only use Hickory if we are NOT on Android, and we either have resolv.conf or we are on Windows
+                    let use_hickory = !is_android && (has_resolv_conf || is_windows);
+                    builder.hickory_dns(use_hickory)
+                };
+
+                let client = builder.build().context("Failed to build HTTP client")?;
 
                 // Initialize a spinner for the initial setup phase
                 let spinner = indicatif::ProgressBar::new_spinner();
@@ -1472,6 +1476,7 @@ impl<'a> Extractor<'a> {
                 let fd = file.as_raw_fd();
                 let size = meta.len() as libc::off_t;
 
+                // SAFETY: fd is a valid open file descriptor owned by `file` for this scope.
                 unsafe {
                     let _ = libc::posix_fadvise(fd, 0, size, libc::POSIX_FADV_SEQUENTIAL);
                 }
@@ -1491,6 +1496,7 @@ impl<'a> Extractor<'a> {
             if let Ok(mut zipfile) = archive.by_name("payload.bin") {
                 if zipfile.compression() == zip::CompressionMethod::Stored {
                     let base_offset = zipfile.data_start().ok_or_else(|| anyhow::anyhow!("Failed to determine the starting byte offset of payload.bin inside the ZIP"))?;
+                    // SAFETY: Read-only mapping of an input archive opened exclusively for reading.
                     let mmap = unsafe { Mmap::map(&file) }.context("failed to mmap zip file")?;
                     return Ok(PayloadSource::MappedOffset(mmap, base_offset as usize));
                 }
@@ -1531,6 +1537,7 @@ impl<'a> Extractor<'a> {
                     // SYNC: Ensure data is physically committed before mapping for correctness
                     temp_file.as_file().sync_all()?;
 
+                    // SAFETY: Read-only mapping of our private temp file after sync_all; no external writers.
                     let mmap = unsafe { Mmap::map(temp_file.as_file()) }
                         .context("Failed to mmap streamed payload")?;
 
@@ -1547,6 +1554,7 @@ impl<'a> Extractor<'a> {
         }
 
         // 3. CASE: Raw payload.bin (Zero-copy mapping)
+        // SAFETY: Read-only mapping of an input payload file opened for reading.
         let mmap = unsafe { Mmap::map(&file) }
             .with_context(|| format!("failed to mmap raw payload file: {path:?}"))?;
 
@@ -1589,6 +1597,7 @@ impl<'a> Extractor<'a> {
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::io::AsRawFd;
+                // SAFETY: fd is a valid open file descriptor owned by `file` for this scope.
                 unsafe {
                     let fd = file.as_raw_fd();
                     let ret = libc::posix_fallocate(fd, 0, partition_len as libc::off_t);
@@ -1603,6 +1612,7 @@ impl<'a> Extractor<'a> {
 
             file.set_len(partition_len)?;
 
+            // SAFETY: File is newly created with create_new(true) and pre-sized to partition_len.
             let mmap_mut = unsafe { MmapMut::map_mut(&file) }
                 .with_context(|| format!("failed to mmap file: {path:?}"))?;
 
@@ -1703,6 +1713,7 @@ impl<'a> Extractor<'a> {
                 partition_len
             );
 
+            // SAFETY: start + len <= partition_len is verified above, so base_ptr.add(start) stays within the mmap allocation.
             let ptr = unsafe { base_ptr.add(start) };
             out.push((ptr, len));
         }
