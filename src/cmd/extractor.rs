@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::cmd::SubCmd;
 use bzip2::bufread::BzDecoder;
-use chrono::Local;
+use jiff::ZonedDateTime;
 
 use console::Style;
 use crossbeam_channel::unbounded;
@@ -2368,13 +2368,14 @@ impl<'a> Extractor<'a> {
         &self,
         metadata: Option<&std::collections::HashMap<String, String>>,
     ) -> Result<(PathBuf, bool)> {
-        let now = Local::now();
+        let now = ZonedDateTime::now();
         let os_version = metadata.and_then(|m| m.get("version_name").map(|v| v.as_str()));
         let os_version_safe = os_version.map(|v| v.replace(['/', '\\', ' ', ':'], "_"));
+        let ts = now.strftime("%Y-%m-%d_%H-%M-%S");
         let timestamp_folder = if let Some(v) = os_version_safe {
-            format!("extracted_{}_{}", v, now.format("%Y-%m-%d_%H-%M-%S"))
+            format!("extracted_{v}_{ts}")
         } else {
-            format!("extracted_{}", now.format("%Y-%m-%d_%H-%M-%S"))
+            format!("extracted_{ts}")
         };
 
         let dir = match &self.cmd.output_dir {
