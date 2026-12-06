@@ -2,6 +2,8 @@ name: Mirror to Codeberg
 
 on:
   push:
+    branches-ignore:
+      - 'dependabot/**'
   workflow_dispatch:
 
 concurrency:
@@ -14,6 +16,7 @@ permissions:
 jobs:
   mirror:
     name: Sync to Codeberg
+    if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
 
     steps:
