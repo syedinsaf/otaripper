@@ -4,6 +4,7 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+  workflow_call:
   schedule:
     # Run every Sunday at 00:00 UTC
     - cron: '0 0 * * 0'
@@ -17,14 +18,20 @@ jobs:
       - name: Get latest release version
         id: get_version
         run: |
-          if [ "${{ github.event_name }}" = "release" ]; then
-            TAG_NAME="${{ github.event.release.tag_name }}"
-          else
-            # Fetch latest release tag from GitHub API
-            TAG_NAME=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-              "https://api.github.com/repos/${{ github.repository }}/releases/latest" | \
-              grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-          fi
+          case "${{ github.event_name }}:${{ github.ref }}" in
+            release:*)
+              TAG_NAME="${{ github.event.release.tag_name }}"
+              ;;
+            *:refs/tags/*)
+              TAG_NAME="${{ github.ref_name }}"
+              ;;
+            *)
+              # Fetch latest release tag from GitHub API
+              TAG_NAME=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+                "https://api.github.com/repos/${{ github.repository }}/releases/latest" | \
+                grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+              ;;
+          esac
           
           if [ -z "$TAG_NAME" ]; then
             echo "Error: Could not determine tag name."
