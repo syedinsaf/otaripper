@@ -492,7 +492,7 @@ The CI automatically compiles `otaripper-lite` binaries (`--no-default-features`
 
 ### Automated Package Manager Publishing
 Once the `release` job publishes assets and `checksums.txt` for a `v*` tag, `build-release.yaml` fans out via `workflow_call` to update downstream package registries automatically:
-* **Homebrew (`homebrew.yml`):** Extracts the four `.tar.gz` SHA-256 digests (`macos-arm64`, `macos-x86_64`, `linux-arm64`, `linux-static-x86_64`) from `checksums.txt` and updates `Formula/otaripper.rb` in [`syedinsaf/homebrew-tap`](https://github.com/syedinsaf/homebrew-tap), which in turn runs `brew install`, `brew test`, and `brew audit` across macOS and Linux.
+* **Homebrew (`homebrew.yml`):** Serves macOS and non-Arch Linux distributions (Debian, Ubuntu, Fedora, RHEL, openSUSE, etc.) with prebuilt static `x86_64` and `arm64` binaries—avoiding separate `.deb`/`.rpm`/Flatpak packaging. Extracts the four `.tar.gz` SHA-256 digests (`macos-arm64`, `macos-x86_64`, `linux-arm64`, `linux-static-x86_64`) from `checksums.txt` and updates `Formula/otaripper.rb` in [`syedinsaf/homebrew-tap`](https://github.com/syedinsaf/homebrew-tap), which runs `brew install`, `brew test`, and `brew audit` across macOS and Linux.
 * **Winget (`winget.yml`):** Submits multi-architecture (`x64` + `arm64`) manifest updates to `microsoft/winget-pkgs`.
 * **AUR (`aur.yml`):** Updates `otaripper` and `otaripper-bin` `PKGBUILD`/`.SRCINFO` metadata from `checksums.txt`.
 * **Crates.io (`crate.yml`):** Publishes the crate release to `crates.io`.
