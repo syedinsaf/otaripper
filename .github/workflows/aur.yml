@@ -28,7 +28,11 @@ jobs:
           if [ "${{ github.event_name }}" = "release" ]; then
             TAG_NAME="${{ github.event.release.tag_name }}"
           else
-            TAG_NAME=$(curl -fsSL "https://api.github.com/repos/${{ github.repository }}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+            TAG_NAME=$(curl -fsSL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://api.github.com/repos/${{ github.repository }}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+          fi
+          if [ -z "$TAG_NAME" ]; then
+            echo "::error::Could not determine release tag name."
+            exit 1
           fi
           VERSION="${TAG_NAME#v}"
 
@@ -64,11 +68,13 @@ jobs:
           AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           # Use ssh-agent for more reliable key handling
-          eval $(ssh-agent -s)
-          ssh-add - <<< "$AUR_KEY"
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$AUR_KEY" | tr -d '\r' | ssh-add -
 
           mkdir -p ~/.ssh
-          ssh-keyscan aur.archlinux.org >> ~/.ssh/known_hosts
+          chmod 700 ~/.ssh
+          ssh-keyscan -T 10 aur.archlinux.org >> ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
 
           git config --global user.name "Syed Insaf"
           git config --global user.email "syedinsaf@proton.me"
@@ -78,9 +84,9 @@ jobs:
           cd aur_repo
 
           # Update PKGBUILD using template from repo
-          cp ../aur/${{ matrix.package }}/PKGBUILD .
-          sed -i "s/VERSION_PLACEHOLDER/${{ steps.get_data.outputs.version }}/" PKGBUILD
-          sed -i "s/SHA256_PLACEHOLDER/${{ steps.get_data.outputs.sha256 }}/" PKGBUILD
+          cp "../aur/${{ matrix.package }}/PKGBUILD" .
+          sed -i "s/VERSION_PLACEHOLDER/${{ steps.get_data.outputs.version }}/g" PKGBUILD
+          sed -i "s/SHA256_PLACEHOLDER/${{ steps.get_data.outputs.sha256 }}/g" PKGBUILD
 
           # Generate .SRCINFO
           useradd -m builder
