@@ -44,6 +44,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -63,25 +64,28 @@ jobs:
       - name: Configure ARM64 toolchain
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
-          mkdir -p .cargo
-          cat > .cargo/config.toml <<EOF
-          [target.aarch64-unknown-linux-gnu]
-          linker = "aarch64-linux-gnu-gcc"
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
-          [env]
-          CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc"
-          AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar"
-          EOF
+      - name: Check formatting & lints
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+          cargo clippy --no-default-features --all-targets --locked --target ${{ matrix.target }} -- -D warnings
 
       - name: Run Unit Tests
         if: matrix.test == true
-        run: cargo test --target ${{ matrix.target }}
+        run: |
+          cargo test --locked --target ${{ matrix.target }}
+          cargo test --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Build Full Binary (Release)
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build Lite Binary (Release, no default features)
-        run: cargo build --release --target ${{ matrix.target }} --no-default-features
+        run: cargo build --release --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Dependabot PR Failure Hint
         if: failure() && github.actor == 'dependabot[bot]'
@@ -129,7 +133,7 @@ jobs:
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
 
-          cargo build --release --target aarch64-linux-android
+          cargo build --release --locked --target aarch64-linux-android
 
       - name: Build Lite Android (Release, no default features)
         run: |
@@ -138,7 +142,7 @@ jobs:
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
 
-          cargo build --release --target aarch64-linux-android --no-default-features
+          cargo build --release --locked --target aarch64-linux-android --no-default-features
 
       - name: Dependabot PR Failure Hint
         if: failure() && github.actor == 'dependabot[bot]'
@@ -185,13 +189,15 @@ jobs:
 
       - name: Run Unit Tests
         if: matrix.test == true
-        run: cargo test --target ${{ matrix.target }}
+        run: |
+          cargo test --locked --target ${{ matrix.target }}
+          cargo test --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Build Full Binary (Release)
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build Lite Binary (Release, no default features)
-        run: cargo build --release --target ${{ matrix.target }} --no-default-features
+        run: cargo build --release --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Dependabot PR Failure Hint
         if: failure() && github.actor == 'dependabot[bot]'
@@ -234,11 +240,16 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Run Unit Tests
+        run: |
+          cargo test --locked --target ${{ matrix.target }}
+          cargo test --locked --target ${{ matrix.target }} --no-default-features
+
       - name: Build Full Binary (Release)
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build Lite Binary (Release, no default features)
-        run: cargo build --release --target ${{ matrix.target }} --no-default-features
+        run: cargo build --release --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Dependabot PR Failure Hint
         if: failure() && github.actor == 'dependabot[bot]'

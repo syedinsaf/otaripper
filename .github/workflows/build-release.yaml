@@ -18,13 +18,17 @@ jobs:
   version-check:
     name: Verify tag matches Cargo.toml version
     runs-on: ubuntu-latest
-    if: github.event.repository.fork == false && startsWith(github.ref, 'refs/tags/')
+    if: github.event.repository.fork == false
     steps:
       - uses: actions/checkout@v6
 
       - name: Extract versions
         shell: bash
         run: |
+          if ! [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "Non-tag trigger (${{ github.event_name }}); skipping strict tag-version check."
+            exit 0
+          fi
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           CARGO_VERSION=$(grep '^version\s*=' Cargo.toml | head -n1 | sed 's/.*"\(.*\)".*/\1/')
 
@@ -82,23 +86,17 @@ jobs:
       - name: Configure ARM64 toolchain
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
-          mkdir -p .cargo
-          cat > .cargo/config.toml <<EOF
-          [target.aarch64-unknown-linux-gnu]
-          linker = "aarch64-linux-gnu-gcc"
-
-          [env]
-          CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc"
-          AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar"
-          EOF
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
       - name: Build Full
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build Lite
         run: |
           cp target/${{ matrix.target }}/release/${BIN_NAME} target/${{ matrix.target }}/release/${BIN_NAME}-full
-          cargo build --release --target ${{ matrix.target }} --no-default-features
+          cargo build --release --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Package
         shell: bash
@@ -125,7 +123,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.outname }}
-          path: dist/
+          path: |
+            dist/
+            *.tar.gz.sha256
 
       - name: Stage Assets to Draft Release
         uses: softprops/action-gh-release@v3
@@ -165,13 +165,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build Full
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build Lite
         shell: bash
         run: |
           cp target/${{ matrix.target }}/release/${BIN_NAME}.exe target/${{ matrix.target }}/release/${BIN_NAME}-full.exe
-          cargo build --release --target ${{ matrix.target }} --no-default-features
+          cargo build --release --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Package
         shell: bash
@@ -194,7 +194,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.outname }}
-          path: dist/
+          path: |
+            dist/
+            *.zip.sha256
 
       - name: Stage Assets to Draft Release
         uses: softprops/action-gh-release@v3
@@ -233,12 +235,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build Full
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build Lite
         run: |
           cp target/${{ matrix.target }}/release/${BIN_NAME} target/${{ matrix.target }}/release/${BIN_NAME}-full
-          cargo build --release --target ${{ matrix.target }} --no-default-features
+          cargo build --release --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Package
         run: |
@@ -263,7 +265,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.outname }}
-          path: dist/
+          path: |
+            dist/
+            *.tar.gz.sha256
 
       - name: Stage Assets to Draft Release
         uses: softprops/action-gh-release@v3
@@ -307,7 +311,7 @@ jobs:
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
 
-          cargo build --release --target aarch64-linux-android
+          cargo build --release --locked --target aarch64-linux-android
 
       - name: Build Lite Android
         run: |
@@ -318,7 +322,7 @@ jobs:
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
 
-          cargo build --release --target aarch64-linux-android --no-default-features
+          cargo build --release --locked --target aarch64-linux-android --no-default-features
 
       - name: Package
         run: |
@@ -343,7 +347,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: android-arm64
-          path: dist/
+          path: |
+            dist/
+            *.zip.sha256
 
       - name: Stage Assets to Draft Release
         uses: softprops/action-gh-release@v3
@@ -366,13 +372,17 @@ jobs:
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: artifacts
 
       - name: Generate Master Checksums
         run: |
-          find artifacts -type f -name "*.sha256" -exec cat {} + | sort > checksums.txt
+          find artifacts -type f \( -name "*.tar.gz.sha256" -o -name "*.zip.sha256" \) -exec cat {} + | sort > checksums.txt
+          if [ ! -s checksums.txt ]; then
+            echo "::error::No archive checksums were found!"
+            exit 1
+          fi
           echo "Generated checksums.txt:"
           cat checksums.txt
 
@@ -391,9 +401,9 @@ jobs:
   cleanup:
     name: Cleanup on Failure
     runs-on: ubuntu-latest
-    # this runs only if one of the build jobs fails
+    # this runs only if one of the build jobs fails on a tag push
     needs: [linux-matrix, windows-matrix, macos-matrix, android-arm64]
-    if: github.event.repository.fork == false && always() && contains(needs.*.result, 'failure')
+    if: github.event.repository.fork == false && startsWith(github.ref, 'refs/tags/') && always() && contains(needs.*.result, 'failure')
     permissions:
       contents: write
     steps:

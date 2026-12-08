@@ -28,16 +28,20 @@ jobs:
           if [ "${{ github.event_name }}" = "release" ]; then
             TAG_NAME="${{ github.event.release.tag_name }}"
           else
-            TAG_NAME=$(curl -s "https://api.github.com/repos/${{ github.repository }}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+            TAG_NAME=$(curl -fsSL "https://api.github.com/repos/${{ github.repository }}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
           fi
           VERSION="${TAG_NAME#v}"
 
           # Check if AUR already has this version
-          AUR_VERSION=$(curl -s "https://aur.archlinux.org/rpc/?v=5&type=info&arg=${{ matrix.package }}" | sed -n 's/.*"Version":"\([^"]*\)".*/\1/p')
+          AUR_VERSION=$(curl -fsSL "https://aur.archlinux.org/rpc/?v=5&type=info&arg=${{ matrix.package }}" | sed -n 's/.*"Version":"\([^"]*\)".*/\1/p')
           echo "AUR version: $AUR_VERSION"
           echo "New version: $VERSION-1"
 
-          # Temporarily forced to false for testing
+          if [ "$AUR_VERSION" = "${VERSION}-1" ]; then
+            echo "AUR is already up to date (${VERSION}-1); skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
           if [ "${{ matrix.package }}" = "otaripper-bin" ]; then
@@ -48,7 +52,7 @@ jobs:
             URL="https://github.com/${{ github.repository }}/archive/refs/tags/${TAG_NAME}.tar.gz"
           fi
 
-          curl -L -o release_file "$URL"
+          curl -fsSL -o release_file "$URL"
           SHA256=$(sha256sum release_file | awk '{ print $1 }')
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -70,7 +74,6 @@ jobs:
           git config --global user.email "syedinsaf@proton.me"
           git config --global --add safe.directory '*'
 
-          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=no"
           git clone ssh://aur@aur.archlinux.org/${{ matrix.package }}.git aur_repo
           cd aur_repo
 

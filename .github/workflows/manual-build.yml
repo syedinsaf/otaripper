@@ -52,23 +52,17 @@ jobs:
       - name: Configure ARM64 toolchain
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
-          mkdir -p .cargo
-          cat > .cargo/config.toml <<EOF
-          [target.aarch64-unknown-linux-gnu]
-          linker = "aarch64-linux-gnu-gcc"
-
-          [env]
-          CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc"
-          AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar"
-          EOF
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
       - name: Build Full
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build Lite
         run: |
           cp target/${{ matrix.target }}/release/${BIN_NAME} target/${{ matrix.target }}/release/${BIN_NAME}-full
-          cargo build --release --target ${{ matrix.target }} --no-default-features
+          cargo build --release --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Package
         shell: bash
@@ -119,13 +113,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build Full
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build Lite
         shell: bash
         run: |
           cp target/${{ matrix.target }}/release/${BIN_NAME}.exe target/${{ matrix.target }}/release/${BIN_NAME}-full.exe
-          cargo build --release --target ${{ matrix.target }} --no-default-features
+          cargo build --release --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Package
         shell: bash
@@ -171,12 +165,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build Full
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build Lite
         run: |
           cp target/${{ matrix.target }}/release/${BIN_NAME} target/${{ matrix.target }}/release/${BIN_NAME}-full
-          cargo build --release --target ${{ matrix.target }} --no-default-features
+          cargo build --release --locked --target ${{ matrix.target }} --no-default-features
 
       - name: Package
         run: |
@@ -229,7 +223,7 @@ jobs:
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
 
-          cargo build --release --target aarch64-linux-android
+          cargo build --release --locked --target aarch64-linux-android
 
       - name: Build Lite Android
         run: |
@@ -240,7 +234,7 @@ jobs:
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
 
-          cargo build --release --target aarch64-linux-android --no-default-features
+          cargo build --release --locked --target aarch64-linux-android --no-default-features
 
       - name: Package
         run: |
