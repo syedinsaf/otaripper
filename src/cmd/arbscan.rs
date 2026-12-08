@@ -235,6 +235,73 @@ fn find_hash_header(seg: &[u8]) -> Option<usize> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
+fn extract_xbl_from_ota(
+    no_json: bool,
+    path: &Path,
+    path_str: &str,
+    is_url: bool,
+    #[cfg(feature = "remote")] remote_client: Option<reqwest::blocking::Client>,
+    #[cfg(not(feature = "remote"))] _remote_client: Option<()>,
+    base_offset_opt: Option<u64>,
+    metadata: Option<std::collections::HashMap<String, String>>,
+) -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let cmd = Cmd {
+        subcmd: None,
+        list: false,
+        threads: None,
+        output_dir: Some(temp_dir.path().to_path_buf()),
+        partitions: vec!["xbl_config".to_string()],
+        no_verify: true,
+        strict: false,
+        print_hash: false,
+        sanity: false,
+        stats: false,
+        no_open: true,
+        positional_payload: Some(path.to_path_buf()),
+        quiet: true,
+    };
+
+    let extractor = Extractor { cmd: &cmd };
+    #[cfg(feature = "remote")]
+    if is_url {
+        let base_offset = base_offset_opt
+            .ok_or_else(|| anyhow::anyhow!("Failed to find payload offset inside remote source"))?;
+        let client =
+            remote_client.ok_or_else(|| anyhow::anyhow!("Remote client was not initialized."))?;
+        extractor.run_remote_preopened(path_str, client, base_offset)?;
+    } else {
+        extractor.run_without_metadata()?;
+    }
+    #[cfg(not(feature = "remote"))]
+    {
+        let _ = (path_str, is_url, base_offset_opt);
+        extractor.run_without_metadata()?;
+    }
+
+    let mut xbl_path = None;
+    for entry in std::fs::read_dir(temp_dir.path())? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.is_dir() {
+            let candidate = p.join("xbl_config.img");
+            if candidate.exists() {
+                xbl_path = Some(candidate);
+                break;
+            }
+        }
+    }
+
+    let xbl_path =
+        xbl_path.ok_or_else(|| anyhow::anyhow!("xbl_config.img was not found in the payload!"))?;
+
+    match do_run(no_json, &xbl_path, path, metadata) {
+        Ok(()) => Ok(()),
+        Err(e) => anyhow::bail!("{}", e),
+    }
+}
+
 pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
     let path_str = path.to_str().unwrap_or("");
     let is_url = path_str.starts_with("http://") || path_str.starts_with("https://");
@@ -242,6 +309,7 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
     let mut metadata = None;
     let mut is_zip = false;
     let mut is_elf = false;
+    let mut is_payload = false;
 
     #[cfg(feature = "remote")]
     let mut remote_client = None;
@@ -272,6 +340,8 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
                 is_zip = true;
             } else if magic == [0x7f, b'E', b'L', b'F'] {
                 is_elf = true;
+            } else if &magic == b"CrAU" {
+                is_payload = true;
             }
             remote_client = Some(client);
             remote_reader = Some(reader);
@@ -330,6 +400,8 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
             is_elf = true;
         } else if &magic == b"PK\x03\x04" {
             is_zip = true;
+        } else if &magic == b"CrAU" {
+            is_payload = true;
         }
     }
 
@@ -362,6 +434,22 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
         }
     }
 
+    if is_payload {
+        println!("[arbscan] Raw payload.bin detected. Extracting xbl_config.img temporarily...");
+        #[cfg(feature = "remote")]
+        return extract_xbl_from_ota(
+            no_json,
+            path,
+            path_str,
+            is_url,
+            remote_client.take(),
+            Some(0),
+            metadata,
+        );
+        #[cfg(not(feature = "remote"))]
+        return extract_xbl_from_ota(no_json, path, path_str, is_url, None, Some(0), metadata);
+    }
+
     if is_zip {
         // It's a ZIP archive. Let's see what's inside.
         let mut reader: Box<dyn ReadSeek> = if is_url {
@@ -388,67 +476,42 @@ pub fn run(no_json: bool, path: &Path) -> anyhow::Result<()> {
         metadata = crate::cmd::metadata::extract_metadata_from_zip(&mut archive);
 
         // Check if it is a standard OTA payload zip by checking for payload.bin
-        let payload_base_offset = match archive.by_name("payload.bin") {
-            Ok(zipfile) => Some(zipfile.data_start()),
+        let payload_entry = match archive.by_name("payload.bin") {
+            Ok(zipfile) => {
+                if is_url {
+                    anyhow::ensure!(
+                        zipfile.compression() == zip::CompressionMethod::Stored,
+                        "Remote ZIP streaming requires payload.bin to be STORED (uncompressed), found {:?}",
+                        zipfile.compression()
+                    );
+                }
+                Some(zipfile.data_start())
+            }
             Err(_) => None,
         };
 
-        if let Some(base_offset_opt) = payload_base_offset {
+        if let Some(base_offset_opt) = payload_entry {
             println!("[arbscan] OTA package detected. Extracting xbl_config.img temporarily...");
-            let temp_dir = tempfile::tempdir()?;
-            let cmd = Cmd {
-                subcmd: None,
-                list: false,
-                threads: None,
-                output_dir: Some(temp_dir.path().to_path_buf()),
-                partitions: vec!["xbl_config".to_string()],
-                no_verify: true,
-                strict: false,
-                print_hash: false,
-                sanity: false,
-                stats: false,
-                no_open: true,
-                positional_payload: Some(path.to_path_buf()),
-                quiet: true,
-            };
-
-            let extractor = Extractor { cmd: &cmd };
             #[cfg(feature = "remote")]
-            if is_url {
-                let base_offset = base_offset_opt
-                    .ok_or_else(|| anyhow::anyhow!("Failed to find data_start inside ZIP URL"))?;
-                let client = remote_client
-                    .ok_or_else(|| anyhow::anyhow!("Remote client was not initialized."))?;
-                extractor.run_remote_preopened(path_str, client, base_offset)?;
-            } else {
-                extractor.run_without_metadata()?;
-            }
+            return extract_xbl_from_ota(
+                no_json,
+                path,
+                path_str,
+                is_url,
+                remote_client.take(),
+                base_offset_opt,
+                metadata,
+            );
             #[cfg(not(feature = "remote"))]
-            {
-                let _ = base_offset_opt;
-                extractor.run_without_metadata()?;
-            }
-
-            let mut xbl_path = None;
-            for entry in std::fs::read_dir(temp_dir.path())? {
-                let entry = entry?;
-                let p = entry.path();
-                if p.is_dir() {
-                    let candidate = p.join("xbl_config.img");
-                    if candidate.exists() {
-                        xbl_path = Some(candidate);
-                        break;
-                    }
-                }
-            }
-
-            let xbl_path = xbl_path
-                .ok_or_else(|| anyhow::anyhow!("xbl_config.img was not found in the payload!"))?;
-
-            return match do_run(no_json, &xbl_path, path, metadata) {
-                Ok(()) => Ok(()),
-                Err(e) => anyhow::bail!("{}", e),
-            };
+            return extract_xbl_from_ota(
+                no_json,
+                path,
+                path_str,
+                is_url,
+                None,
+                base_offset_opt,
+                metadata,
+            );
         } else {
             // Treat as EDL firmware or other zip firmware
             println!("[arbscan] EDL firmware zip detected. Scanning for bootloader image...");
@@ -574,7 +637,11 @@ fn do_run(
             continue;
         };
 
-        if p_filesz == 0 || p_offset + p_filesz > file_size {
+        if p_filesz == 0
+            || p_offset
+                .checked_add(p_filesz)
+                .is_none_or(|end| end > file_size)
+        {
             continue;
         }
 

@@ -22,9 +22,9 @@ pub enum SubCmd {
         )]
         output_dir: Option<PathBuf>,
     },
-    /// Extract OEM Anti-Rollback (ARB) metadata from Qualcomm bootloader images
+    /// Extract OEM Anti-Rollback (ARB) metadata from Qualcomm bootloader images, OTA zips, payload.bin, or EDL directories
     #[clap(
-        alias = "arb",
+        visible_alias = "arb",
         override_usage = "otaripper arbscan [OPTIONS] <PATH>\n\n  Note: The 'arb' subcommand only supports the '-n' / '--no-json' flag. Global extraction flags like -l, --strict, or --sanity are not applicable here."
     )]
     Arbscan {
@@ -32,7 +32,7 @@ pub enum SubCmd {
         #[clap(short = 'n', long)]
         no_json: bool,
 
-        /// Path to the bootloader image (e.g., xbl_config.img)
+        /// Path or URL to bootloader image, OTA .zip, raw payload.bin, or EDL directory
         #[clap(value_hint = clap::ValueHint::FilePath, value_name = "PATH")]
         image: PathBuf,
     },
