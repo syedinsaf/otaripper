@@ -180,24 +180,27 @@ winget upgrade syedinsaf.otaripper
 
 ### macOS & Linux (Homebrew)
 
-otaripper is available via Homebrew (Apple Silicon, Intel macOS, ARM64 Linux, and static `x86_64` Linux):
+otaripper is available via the official [Homebrew tap](https://github.com/syedinsaf/homebrew-tap) for macOS (Apple Silicon and Intel) and Linux (ARM64 and static `x86_64`):
 
 ```bash
 brew install syedinsaf/tap/otaripper
 ```
 
-Or tap first and install:
+Or add the tap once and install:
 
 ```bash
 brew tap syedinsaf/tap
 brew install otaripper
 ```
 
-To upgrade later:
+The tap formula is updated automatically with every new release. To upgrade later:
 
 ```bash
+brew update
 brew upgrade otaripper
 ```
+
+> **Note:** Homebrew installs the full `otaripper` CLI binary with HTTP streaming support. If you specifically want `otaripper-lite`, download it from [GitHub Releases](https://github.com/syedinsaf/otaripper/releases).
 
 ### Arch Linux (AUR)
 

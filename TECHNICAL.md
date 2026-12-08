@@ -483,12 +483,19 @@ otaripper’s GitHub Actions CI pipeline implements an industry "Gold Standard" 
 
 ### Two-Layer Checksum Architecture
 1. **The External Archive Hash (`checksums.txt`)**
-   The pipeline compiles a single master `checksums.txt` file containing the hashes of all `.tar.gz` and `.zip` artifacts. This acts as the canonical source of truth for automated package managers (like Winget and AUR) to verify the download before proceeding with a build recipe.
+   The pipeline compiles a single master `checksums.txt` file containing the hashes of all `.tar.gz` and `.zip` artifacts. This acts as the canonical source of truth for automated package managers (like Winget, Homebrew, and AUR) to verify the download before proceeding with a build recipe.
 2. **The Internal Binary Hash (`otaripper.sha256`)**
    A separate `.sha256` file containing the hashes of the raw executables is placed *inside* the release archive. This allows a user to verify the integrity of the binaries locally after extraction, without causing cross-platform filename hash collisions (`otaripper` vs `otaripper.exe`) in the master checksum file.
 
 ### Lite Builds
 The CI automatically compiles `otaripper-lite` binaries (`--no-default-features`) alongside standard builds. These strip away the `reqwest` networking stack, offering a minimal, zero-dependency alternative for users who only extract local files.
+
+### Automated Package Manager Publishing
+Once the `release` job publishes assets and `checksums.txt` for a `v*` tag, `build-release.yaml` fans out via `workflow_call` to update downstream package registries automatically:
+* **Homebrew (`homebrew.yml`):** Extracts the four `.tar.gz` SHA-256 digests (`macos-arm64`, `macos-x86_64`, `linux-arm64`, `linux-static-x86_64`) from `checksums.txt` and updates `Formula/otaripper.rb` in [`syedinsaf/homebrew-tap`](https://github.com/syedinsaf/homebrew-tap), which in turn runs `brew install`, `brew test`, and `brew audit` across macOS and Linux.
+* **Winget (`winget.yml`):** Submits multi-architecture (`x64` + `arm64`) manifest updates to `microsoft/winget-pkgs`.
+* **AUR (`aur.yml`):** Updates `otaripper` and `otaripper-bin` `PKGBUILD`/`.SRCINFO` metadata from `checksums.txt`.
+* **Crates.io (`crate.yml`):** Publishes the crate release to `crates.io`.
 
 ---
 
