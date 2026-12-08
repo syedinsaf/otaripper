@@ -104,9 +104,8 @@ jobs:
 
           cat > "$TAP_DIR/Formula/otaripper.rb" <<EOF
           class Otaripper < Formula
-            desc "Ultra-fast partition extractor for Android OTA files (Local & HTTP URL Streaming)"
+            desc "Fast partition extractor for Android OTA files (Local & HTTP streaming)"
             homepage "https://github.com/syedinsaf/otaripper"
-            version "${VERSION}"
             license "Apache-2.0"
 
             on_macos do
