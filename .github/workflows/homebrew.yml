@@ -1,0 +1,161 @@
+name: Publish to Homebrew
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  workflow_call:
+
+jobs:
+  publish-homebrew:
+    name: Update Homebrew Tap
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve release tag and SHA-256 checksums
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          case "${{ github.event_name }}:${{ github.ref }}" in
+            release:*)
+              TAG_NAME="${{ github.event.release.tag_name }}"
+              ;;
+            *:refs/tags/*)
+              TAG_NAME="${GITHUB_REF#refs/tags/}"
+              ;;
+            *)
+              TAG_NAME="$(
+                curl -fsSL \
+                  -H "Authorization: Bearer ${GH_TOKEN}" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
+                  | jq -r '.tag_name'
+              )"
+              ;;
+          esac
+
+          if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "null" ]; then
+            echo "Failed to resolve release tag." >&2
+            exit 1
+          fi
+
+          VERSION="${TAG_NAME#v}"
+          CHECKSUMS_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/checksums.txt"
+
+          curl -fsSL "$CHECKSUMS_URL" -o checksums.txt
+          if [ ! -s checksums.txt ]; then
+            echo "Downloaded checksums.txt is empty: $CHECKSUMS_URL" >&2
+            exit 1
+          fi
+
+          extract_sha() {
+            local filename="$1"
+            local sha
+            sha="$(awk -v f="$filename" '{gsub(/^\*/, "", $2); if ($2 == f) { print $1; exit }}' checksums.txt)"
+            if [ -z "$sha" ]; then
+              echo "Missing SHA-256 entry for $filename in checksums.txt" >&2
+              exit 1
+            fi
+            printf '%s\n' "$sha"
+          }
+
+          {
+            echo "tag_name=${TAG_NAME}"
+            echo "version=${VERSION}"
+            echo "macos_arm64_sha=$(extract_sha "otaripper-${VERSION}-macos-arm64.tar.gz")"
+            echo "macos_x86_64_sha=$(extract_sha "otaripper-${VERSION}-macos-x86_64.tar.gz")"
+            echo "linux_arm64_sha=$(extract_sha "otaripper-${VERSION}-linux-arm64.tar.gz")"
+            echo "linux_x86_64_sha=$(extract_sha "otaripper-${VERSION}-linux-static-x86_64.tar.gz")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Update Formula/otaripper.rb in syedinsaf/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.WINGET_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          MACOS_ARM64_SHA256: ${{ steps.meta.outputs.macos_arm64_sha }}
+          MACOS_X86_64_SHA256: ${{ steps.meta.outputs.macos_x86_64_sha }}
+          LINUX_ARM64_SHA256: ${{ steps.meta.outputs.linux_arm64_sha }}
+          LINUX_X86_64_SHA256: ${{ steps.meta.outputs.linux_x86_64_sha }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "Missing HOMEBREW_TAP_TOKEN (or fallback WINGET_TOKEN) secret with write access to syedinsaf/homebrew-tap." >&2
+            exit 1
+          fi
+
+          TAP_DIR="$(mktemp -d)"
+          cleanup() {
+            rm -rf "$TAP_DIR"
+          }
+          trap cleanup EXIT
+
+          if ! git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/syedinsaf/homebrew-tap.git" "$TAP_DIR" >/dev/null 2>&1; then
+            echo "Failed to clone syedinsaf/homebrew-tap. Ensure HOMEBREW_TAP_TOKEN has Contents: Read & write access." >&2
+            exit 1
+          fi
+
+          mkdir -p "$TAP_DIR/Formula"
+
+          cat > "$TAP_DIR/Formula/otaripper.rb" <<EOF
+          class Otaripper < Formula
+            desc "Ultra-fast partition extractor for Android OTA files (Local & HTTP URL Streaming)"
+            homepage "https://github.com/syedinsaf/otaripper"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/syedinsaf/otaripper/releases/download/${TAG_NAME}/otaripper-${VERSION}-macos-arm64.tar.gz"
+                sha256 "${MACOS_ARM64_SHA256}"
+              end
+
+              on_intel do
+                url "https://github.com/syedinsaf/otaripper/releases/download/${TAG_NAME}/otaripper-${VERSION}-macos-x86_64.tar.gz"
+                sha256 "${MACOS_X86_64_SHA256}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/syedinsaf/otaripper/releases/download/${TAG_NAME}/otaripper-${VERSION}-linux-arm64.tar.gz"
+                sha256 "${LINUX_ARM64_SHA256}"
+              end
+
+              on_intel do
+                url "https://github.com/syedinsaf/otaripper/releases/download/${TAG_NAME}/otaripper-${VERSION}-linux-static-x86_64.tar.gz"
+                sha256 "${LINUX_X86_64_SHA256}"
+              end
+            end
+
+            def install
+              bin.install "otaripper"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/otaripper --version")
+            end
+          end
+          EOF
+
+          git -C "$TAP_DIR" config user.name "github-actions[bot]"
+          git -C "$TAP_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -z "$(git -C "$TAP_DIR" status --porcelain)" ]; then
+            echo "Formula/otaripper.rb is already up to date for ${VERSION}."
+            exit 0
+          fi
+
+          git -C "$TAP_DIR" add Formula/otaripper.rb
+          git -C "$TAP_DIR" commit -m "otaripper ${VERSION}"
+          if ! git -C "$TAP_DIR" push origin HEAD:main >/dev/null 2>&1; then
+            echo "Failed to push Formula/otaripper.rb to syedinsaf/homebrew-tap. Ensure HOMEBREW_TAP_TOKEN has Contents: Read & write access." >&2
+            exit 1
+          fi
+
+          echo "Updated syedinsaf/homebrew-tap Formula/otaripper.rb to ${VERSION}."

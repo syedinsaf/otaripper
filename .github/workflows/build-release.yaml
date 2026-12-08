@@ -428,6 +428,13 @@ jobs:
     uses: ./.github/workflows/crate.yml
     secrets: inherit
 
+  publish-homebrew:
+    name: Publish to Homebrew
+    needs: release
+    if: github.event.repository.fork == false && startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/homebrew.yml
+    secrets: inherit
+
 # =========================
 # Cleanup on Failure
 # =========================
