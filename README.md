@@ -141,8 +141,9 @@ For architectural details, see [TECHNICAL.md](TECHNICAL.md)
 
 Prebuilt packaged archives are available on the [Releases](https://github.com/syedinsaf/otaripper/releases) page. Download the archive matching your platform:
 
-* **Windows (MSVC):** `otaripper-X.Y.Z-windows-msvc-x86_64.zip`
-* **Windows (GNU):** `otaripper-X.Y.Z-windows-gnu-x86_64.zip`
+* **Windows (MSVC x64):** `otaripper-X.Y.Z-windows-msvc-x86_64.zip`
+* **Windows (MSVC ARM64):** `otaripper-X.Y.Z-windows-msvc-arm64.zip`
+* **Windows (GNU x64):** `otaripper-X.Y.Z-windows-gnu-x86_64.zip`
 * **Linux (glibc):** `otaripper-X.Y.Z-linux-x86_64.tar.gz`
 * **Linux (static/musl):** `otaripper-X.Y.Z-linux-static-x86_64.tar.gz`
 * **Linux (ARM64):** `otaripper-X.Y.Z-linux-arm64.tar.gz`

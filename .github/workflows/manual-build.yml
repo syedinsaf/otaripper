@@ -90,7 +90,7 @@ jobs:
 # Windows Builds
 # =========================
   windows-matrix:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
     if: github.event.repository.fork == false
     strategy:
       fail-fast: false
@@ -98,8 +98,13 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             outname: windows-msvc-x86_64
+            runner: windows-latest
+          - target: aarch64-pc-windows-msvc
+            outname: windows-msvc-arm64
+            runner: windows-11-arm
           - target: x86_64-pc-windows-gnu
             outname: windows-gnu-x86_64
+            runner: windows-latest
 
     steps:
       - uses: actions/checkout@v6

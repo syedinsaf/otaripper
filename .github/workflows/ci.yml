@@ -161,16 +161,22 @@ jobs:
 # =========================
   windows:
     name: ${{ matrix.name }}
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-pc-windows-msvc
             name: Windows (MSVC x86_64)
+            runner: windows-latest
+            test: true
+          - target: aarch64-pc-windows-msvc
+            name: Windows (MSVC ARM64)
+            runner: windows-11-arm
             test: true
           - target: x86_64-pc-windows-gnu
             name: Windows (GNU x86_64)
+            runner: windows-latest
             test: false
 
     steps:

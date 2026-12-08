@@ -140,7 +140,7 @@ jobs:
 # Windows Builds
 # =========================
   windows-matrix:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
     needs: version-check
     permissions:
       contents: write
@@ -150,8 +150,13 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             outname: windows-msvc-x86_64
+            runner: windows-latest
+          - target: aarch64-pc-windows-msvc
+            outname: windows-msvc-arm64
+            runner: windows-11-arm
           - target: x86_64-pc-windows-gnu
             outname: windows-gnu-x86_64
+            runner: windows-latest
 
     steps:
       - uses: actions/checkout@v6
@@ -188,7 +193,11 @@ jobs:
           sha256sum "${BIN_NAME}.exe" "${BIN_NAME}-lite.exe" > "${NAME}.sha256"
           cd ../..
 
-          7z a "$NAME.zip" "./dist/$NAME/*"
+          if command -v 7z >/dev/null 2>&1; then
+            7z a "$NAME.zip" "./dist/$NAME/*"
+          else
+            tar.exe -a -c -f "$NAME.zip" -C "dist/$NAME" .
+          fi
           sha256sum "$NAME.zip" > "$NAME.zip.sha256"
 
       - uses: actions/upload-artifact@v7

@@ -31,6 +31,12 @@ rustflags = [
   "target-feature=+crt-static", # Windows: static CRT is fine and reduces deps
 ]
 
+[target.aarch64-pc-windows-msvc]
+rustflags = [
+  "-C",
+  "target-feature=+crt-static", # Windows ARM64: static CRT avoids VCRUNTIME140.dll dependency
+]
+
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "target-cpu=x86-64-v2", "-C", "target-feature=+crt-static"]
 
