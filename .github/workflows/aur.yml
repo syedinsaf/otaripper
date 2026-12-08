@@ -71,10 +71,14 @@ jobs:
           eval "$(ssh-agent -s)"
           printf '%s\n' "$AUR_KEY" | tr -d '\r' | ssh-add -
 
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          ssh-keyscan -T 10 aur.archlinux.org >> ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
+          KNOWN_HOSTS_FILE="/tmp/aur_known_hosts"
+          ssh-keyscan -T 10 aur.archlinux.org > "$KNOWN_HOSTS_FILE"
+          if [ ! -s "$KNOWN_HOSTS_FILE" ]; then
+            echo "::error::ssh-keyscan returned no host keys for aur.archlinux.org"
+            exit 1
+          fi
+          chmod 600 "$KNOWN_HOSTS_FILE"
+          export GIT_SSH_COMMAND="ssh -o UserKnownHostsFile=$KNOWN_HOSTS_FILE -o StrictHostKeyChecking=yes"
 
           git config --global user.name "Syed Insaf"
           git config --global user.email "syedinsaf@proton.me"
