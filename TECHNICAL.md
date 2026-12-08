@@ -3,7 +3,7 @@
 This document provides detailed technical information about **otaripper’s** architecture, design decisions, and implementation details.
 
 > **v3.7.0 Note:**
-> This release introduces pipelined incremental SHA-256 verification across monotonic extents, thread-local `zstd::bulk::Decompressor` reuse, weight-based Rayon op batching, per-phase `--stats` instrumentation (`open`, `fetch+hash`, `decomp+write`, `final-hash`), unrolled SSE4.1/NEON/AVX SIMD paths with L3-aware non-temporal gating, 1-RTT `CachingHttpReader` ZIP streaming with sliding miss caching, raw `payload.bin` (`CrAU`) ARB inspection with 32 KiB bounded ELF segment reads (`HASH_READ_LIMIT`), `jiff 1.1.0` timestamping (replacing `chrono`), `--local`/`--lite` `build.sh` enhancements, and automated AUR/multi-platform `--locked` CI workflows.
+> This release introduces pipelined incremental SHA-256 verification across monotonic extents, thread-local `zstd::bulk::Decompressor` reuse, weight-based Rayon op batching, per-phase `--stats` instrumentation (`open`, `fetch+hash`, `decomp+write`, `final-hash`), unrolled SSE4.1/NEON/AVX SIMD paths with L3-aware non-temporal gating, native Windows 11 ARM64 (`aarch64-pc-windows-msvc` with `+crt-static` and `windows-11-arm` CI) + multi-arch Winget support, 1-RTT `CachingHttpReader` ZIP streaming with sliding miss caching, raw `payload.bin` (`CrAU`) ARB inspection with 32 KiB bounded ELF segment reads (`HASH_READ_LIMIT`), `jiff 1.1.0` timestamping (replacing `chrono`), `--local`/`--lite` `build.sh` enhancements, and automated AUR/multi-platform `--locked` CI workflows.
 
 ---
 
@@ -152,17 +152,21 @@ For multi-extent writes where zero-copy streaming isn't possible, memory allocat
 
 ### Automatic CPU Detection
 
-CPU capabilities are detected once at startup and cached globally using a thread-safe `std::sync::LazyLock` static container.
+CPU capabilities are detected once at startup and cached globally using a thread-safe `std::sync::LazyLock` static container on `x86_64`, while `aarch64` targets (Windows 11 ARM64, Apple Silicon, Linux ARM64, Android) leverage baseline ARM64 NEON auto-vectorization and hardware ARMv8 SHA-256 crypto extensions:
 
 ```
-Priority Order:
+x86_64 Priority Order:
   AVX-512 (512-bit)
   AVX2    (256-bit)
+  SSE4.1  (128-bit)
   SSE2    (128-bit)
   Scalar  (fallback)
+
+aarch64 (Windows 11 ARM64 / macOS / Linux / Android):
+  64-byte chunk NEON auto-vectorized checks + native memcpy + ARMv8 Crypto SHA-256
 ```
 
-Detection uses `is_x86_feature_detected!` and is fully runtime-safe. Let-binding references resolve directly to the static container via the `Deref` trait.
+On `x86_64`, detection uses `is_x86_feature_detected!` and is fully runtime-safe. Let-binding references resolve directly to the static container via the `Deref` trait.
 
 ---
 

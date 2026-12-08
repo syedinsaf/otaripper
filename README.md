@@ -99,6 +99,7 @@ Version **3.7.0** delivers high-throughput extraction with pipelined SHA-256 ver
 
 * **Pipelined Verification & Bulk Zstd Reuse**: Computes partition SHA-256 digests incrementally across monotonic operations while writes finish, and reuses thread-local `zstd::bulk::Decompressor` buffers for zero-allocation single-extent decompression.
 * **Hardware-Protected SIMD Streaming**: Alignment-safe non-temporal stores (`vmovntdq` on AVX-512 / AVX2) with cache-aware thresholds bypass CPU cache pollution for gigabyte-scale partition writes with zero risk of CPU alignment faults.
+* **First-Class ARM64 & Windows 11 on ARM Support**: Native `aarch64` builds across Windows 11 ARM64 (Snapdragon X / Copilot+ PCs with `+crt-static`), macOS Apple Silicon, Linux ARM64, and Android Termux — leveraging hardware ARMv8 SHA-256 crypto acceleration and LLVM-vectorized NEON SIMD paths with zero emulation overhead.
 * **Resilient RAM & Container Adaptation**: Dynamically checks physical RAM to choose between zero-copy memory decompression and localized disk streaming, with graceful fallbacks in minimal containers lacking `/proc`.
 * **Zstandard (`zstd`) Decompression**: Full support for Android update engine minor version 10 operations (`REPLACE_ZSTD`), enabling fast, streamable extraction of modern zstd-compressed OTAs (e.g. Vivo, iQOO) directly into single-extent zero-copy memory maps or SIMD worker pools.
 * **Parallel HTTP Streaming (1-RTT Init & Keep-Alive Cache)**: Extracts specific partitions directly from a remote URL using parallel 8 MiB chunked `Range` requests, initial 1-RTT ZIP head+tail pre-fetching (`CachingHttpReader`), and sliding miss caching.
@@ -142,7 +143,7 @@ For architectural details, see [TECHNICAL.md](TECHNICAL.md)
 Prebuilt packaged archives are available on the [Releases](https://github.com/syedinsaf/otaripper/releases) page. Download the archive matching your platform:
 
 * **Windows (MSVC x64):** `otaripper-X.Y.Z-windows-msvc-x86_64.zip`
-* **Windows (MSVC ARM64):** `otaripper-X.Y.Z-windows-msvc-arm64.zip`
+* **Windows (MSVC ARM64):** `otaripper-X.Y.Z-windows-msvc-arm64.zip` *(Snapdragon X / Copilot+ PCs)*
 * **Windows (GNU x64):** `otaripper-X.Y.Z-windows-gnu-x86_64.zip`
 * **Linux (glibc):** `otaripper-X.Y.Z-linux-x86_64.tar.gz`
 * **Linux (static/musl):** `otaripper-X.Y.Z-linux-static-x86_64.tar.gz`
@@ -163,7 +164,7 @@ otaripper releases follow a "Gold Standard" two-layer checksum architecture:
 
 ### Windows (winget)
 
-otaripper is available via the Windows Package Manager:
+otaripper is available via the Windows Package Manager (automatically installs native `x64` or `ARM64` builds):
 
 ```powershell
 winget install syedinsaf.otaripper
@@ -396,7 +397,7 @@ otaripper-native/otaripper
 
 ### Windows (PowerShell – MSVC)
 
-On Windows, a native PowerShell script is provided.
+On Windows (both x64 and ARM64), a native PowerShell script is provided.
 It uses the official **Windows rustup installer** and defaults to the **MSVC toolchain**.
 
 #### Requirements

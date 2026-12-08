@@ -66,5 +66,5 @@ jobs:
           identifier: syedinsaf.otaripper
           # Use the tag name detected in the first step
           release-tag: ${{ steps.get_version.outputs.tag_name }}
-          installers-regex: 'windows-msvc-x86_64\.zip$'
+          installers-regex: 'windows-msvc-(x86_64|arm64)\.zip$'
           token: ${{ secrets.WINGET_TOKEN }}
