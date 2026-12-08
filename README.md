@@ -64,26 +64,26 @@ Unlike many extraction tools, otaripper **verifies output images by default** an
 
 ## Feature Comparison
 
-| Feature | otaripper v3.7 | payload-dumper-go | payload_dumper (Python) |
-| :--- | :---: | :---: | :---: |
-| **Output verification** | ✅ SHA-256 | ❌ | ❌ |
-| **Remote HTTP Streaming** | ✅ (Parallel) | ❌ | ❌ |
-| **Network Error Recovery** | ✅ (Auto-resume) | ❌ | ❌ |
-| **Zstd Compressed Payloads** | ✅ (v10 / Vivo) | ❌ | ❌ |
-| **SIMD optimization** | ✅ AVX-512/AVX2 | ❌ | ❌ |
-| **Qualcomm ARB Analysis** | ✅ | ❌ | ❌ |
-| **Firmware Metadata parsing** | ✅ | ❌ | ❌ |
-| **Corrupt Image Detection** | ✅ (Sanity checks) | ❌ | ❌ |
-| **Cache-aware large writes** | ✅ | ❌ | ❌ |
-| **Zero-Copy Decompression** | ✅ | ❌ | ❌ |
-| **Direct ZIP Memory Mapping** | ✅ | ❌ (Extracts temp) | ❌ |
-| **Graceful interruption** | ✅ | ❌ | ❌ |
-| **Auto-cleanup on failure** | ✅ | ❌ | ❌ |
-| **Performance statistics** | ✅ | ❌ | ❌ |
-| **Selective extraction** | ✅ | ✅ | ✅ |
-| **Multi-threaded** | ✅ | ✅ | ❌ (1 thread) |
-| **Cross-platform** | ✅ | ✅ | ⚠️ Python |
-| **Standalone binary** | ✅ | ✅ | ❌ |
+| Feature                       | otaripper v3.7                    | payload-dumper-go  | payload_dumper (Python) |
+| :---------------------------- | :-------------------------------- | :----------------- | :---------------------- |
+| **Output Verification**       | ✅ Pipelined SHA-256              | ❌                 | ❌                      |
+| **Remote HTTP Streaming**     | ✅ Parallel (1-RTT Init)          | ❌                 | ❌                      |
+| **Network Error Recovery**    | ✅ Auto-Resume & Backoff          | ❌                 | ❌                      |
+| **Zstd Compressed Payloads**  | ✅ Minor v10 (Vivo / iQOO)        | ❌                 | ❌                      |
+| **SIMD Acceleration**         | ✅ AVX-512 / AVX2 / SSE4.1 / NEON | ❌                 | ❌                      |
+| **Qualcomm ARB Analysis**     | ✅ OTA / Raw Payload / EDL        | ❌                 | ❌                      |
+| **Firmware Metadata Parsing** | ✅ Banner + Folder Naming         | ❌                 | ❌                      |
+| **Corrupt Image Detection**   | ✅ Sanity Checks                  | ❌                 | ❌                      |
+| **Cache-Aware Large Writes**  | ✅ Non-Temporal Streaming         | ❌                 | ❌                      |
+| **Zero-Copy Decompression**   | ✅ Direct-to-Mmap + Zstd Pool     | ❌                 | ❌                      |
+| **Direct ZIP Memory Mapping** | ✅ Zero-Copy (`STORED`)           | ❌ (Extracts temp) | ❌                      |
+| **Graceful Interruption**     | ✅ Clean `Ctrl+C` Handling        | ❌                 | ❌                      |
+| **Auto-Cleanup on Failure**   | ✅ Transactional Rollback         | ❌                 | ❌                      |
+| **Performance Statistics**    | ✅ Per-Phase Breakdown            | ❌                 | ❌                      |
+| **Selective Extraction**      | ✅                                | ✅                 | ✅                      |
+| **Multi-Threaded**            | ✅                                | ✅                 | ❌ (Single-threaded)    |
+| **Cross-Platform**            | ✅ (9 Native Targets)             | ✅                 | ⚠️ Python               |
+| **Standalone Binary**         | ✅ (Full & Lite)                  | ✅                 | ❌                      |
 
 > *Comparison reflects upstream [`ssut/payload-dumper-go`](https://github.com/ssut/payload-dumper-go) and [`vm03/payload_dumper`](https://github.com/vm03/payload_dumper) feature sets as of 2026; maintained forks may differ.*
 >
