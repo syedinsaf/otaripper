@@ -2,8 +2,8 @@
 
 This document provides detailed technical information about **otaripper’s** architecture, design decisions, and implementation details.
 
-> **v3.6.0 Note:**
-> This release introduces SIMD non-temporal memory alignment fault protection (`vmovntdq` head misalignment handling for AVX2 and AVX-512), hardened available RAM querying with fallback to disk extraction for constrained/containerized environments, Cargo 1.100 supply-chain cooldown protection (`global-min-publish-age = "3 days"`), native unused-dependency lint tracking (`[lints.cargo]`), updated MSRV (Rust 1.100), dependency updates (`sysinfo 0.40.3`, `zip 9.5.1`, `prost 0.14.6`, `zstd 0.14.4`), and overhauled, robust `build.sh` and `build.ps1` native build scripts.
+> **v3.7.0 Note:**
+> This release introduces pipelined incremental SHA-256 verification across monotonic extents, thread-local `zstd::bulk::Decompressor` reuse, weight-based Rayon op batching, per-phase `--stats` instrumentation (`open`, `fetch+hash`, `decomp+write`, `final-hash`), unrolled SSE4.1/NEON/AVX SIMD paths with L3-aware non-temporal gating, 1-RTT `CachingHttpReader` ZIP streaming with sliding miss caching, raw `payload.bin` (`CrAU`) ARB inspection with 32 KiB bounded ELF segment reads (`HASH_READ_LIMIT`), `jiff 1.1.0` timestamping (replacing `chrono`), `--local`/`--lite` `build.sh` enhancements, and automated AUR/multi-platform `--locked` CI workflows.
 
 ---
 
@@ -318,16 +318,17 @@ Disabled only with `--no-verify`.
 
 The `arb` (or `arbscan`) subcommand performs low-level ELF structural analysis and Secure Boot integrity checks on Qualcomm Extensible Bootloader configurations (`xbl_config.img` / `xbl_config.elf`). 
 
-### 1. Zero-Download Payload & EDL ZIP Extraction
-When given a full local or remote OTA ZIP package, `otaripper` does not unpack the entire payload.
-* **OTA Packages**: Coordinates with the `Extractor` to stream only the exact block ranges of the tiny `xbl_config` partition from the remote server, performing the analysis within milliseconds.
+### 1. Zero-Download Payload, Raw `payload.bin` & EDL ZIP Extraction
+When given a full local or remote OTA ZIP package or raw `payload.bin`, `otaripper` does not unpack the entire payload.
+* **OTA Packages & Raw `payload.bin`**: Coordinates with the `Extractor` (supporting both ZIP-packaged and raw `CrAU` `payload.bin` inputs, locally or via HTTP URL) to stream only the exact block ranges of the tiny `xbl_config` partition, performing analysis within milliseconds.
+* **Remote ZIP Safety**: Enforces upfront that remote OTA `payload.bin` entries use `STORED` (uncompressed) storage before issuing byte-range extraction requests.
 * **EDL ZIP Packages**: Detects the EDL layout if `payload.bin` is missing. To avoid latency, it iterates through the ZIP Central Directory in-memory using `archive.file_names()`. This prevents calling `by_index(i)` on every entry, which triggers redundant HTTP Range requests and causes remote scans to hang. It locates the best candidate (`xbl_config.img` -> `xbl_config.elf` -> `xbl.img` -> `xbl.elf`), and streams only that candidate file using a single `by_name(...)` request to a local temporary folder.
 * **Directories**: Recursively scans files in the directory to locate the highest-priority bootloader candidate directly.
 
 ### 2. ELF Header & Program Header Table Parsing
 * **Magic Validation**: The engine inspects the ELF identification bytes (`\x7fELF`) to verify a valid little-endian ELF64 layout (`ELFCLASS64`, `ELFDATA2LSB`).
-* **Program Header Navigation**: Extracts the program header table offset (`e_phoff`) and entries count (`e_phnum`).
-* **Segment Filtering**: Iterates through program segments under **20 MB** (`MAX_SEGMENT_SIZE`) to filter candidates for the Secure Boot `HASH` metadata partition, enforcing that the target segment is non-executable (`(p_flags & 0x1) == 0`).
+* **Program Header Navigation**: Extracts the program header table offset (`e_phoff`) and entries count (`e_phnum`) with `checked_add` overflow guards.
+* **Segment Filtering & Bounded Reads**: Iterates through program segments under **20 MB** (`MAX_SEGMENT_SIZE`) enforcing non-executable segments (`(p_flags & 0x1) == 0`), and caps metadata reads at **32 KiB** (`HASH_READ_LIMIT`) to keep remote and local segment parsing fast and bounded.
 
 ### 3. Multi-Digest Secure Boot Verification (SHA-256 / SHA-384)
 To parse the Secure Boot hash table header safely, the engine scans the program segment for the structured Qualcomm `HASH` header signature block:
@@ -347,7 +348,7 @@ It reads the little-endian fields to retrieve the target:
 
 ### 5. Smart Auto-Detection & Sanitized Export
 When writing JSON outputs, the engine pre-processes inputs to ensure strict filesystem safety:
-* **Firmware Auto-Detection**: Automatically parses `META-INF/com/android/metadata` or `version_info.txt` JSON structures to extract both the `device_model` (e.g. `product_name` / `product_model`) and `update_label` (`version_name`) simultaneously. This skips manual prompts and directly names the output JSON file (e.g., `PJZ110_16.0.5.701(CN01)_260303_ARB(1).json`).
+* **Firmware Auto-Detection**: Automatically parses `META-INF/com/android/metadata` or `version_info.txt` JSON structures to extract both the `device_model` (e.g. `product_name` / `product_model`) and `update_label` (`version_name`) simultaneously, deduplicating redundant device-model prefixes when naming the output JSON file (e.g., `PJZ110_16.0.5.701(CN01)_260303_ARB(1).json`).
 * **CDN URL Expiry Cleansing**: Strips protocol schemes and complex query string parameters (which contain illegal Windows filesystem characters like `?`, `&`, or `=`) before generating the output filename.
 * **User Input Sanitization**: Pre-cleanses spaces, slashes, and backslashes (e.g. `16.0.7.500\`) to eliminate duplicate underscores in the generated filename.
 * **ARB Level Suffixing**: Automatically appends the actual Anti-Rollback index to the final filename (as `_ARB(N).json`), making the level instantly readable on disk.
@@ -419,16 +420,16 @@ No partial or ambiguous state is ever left behind.
 ### Optimization Strategies
 
 1. Memory-mapped I/O (Files and Zip Offsets)
-2. Contention-free parallelism
-3. SIMD acceleration
-4. Extent coalescing
-5. **Hot-path specialization (v2.1)**
+2. Contention-free parallelism & weight-based small-op batching
+3. SIMD acceleration (`AVX-512` / `AVX2` / `SSE4.1` / `SSE2` / `NEON`) & L3-gated non-temporal stores
+4. Pipelined incremental SHA-256 verification & bulk Zstandard context reuse
+5. Extent coalescing & 1-RTT remote ZIP initialization (`CachingHttpReader`)
 
 ---
 
 ### Built-in Statistics (`--stats`)
 
-Reports per-partition and total throughput to identify bottlenecks.
+Reports per-partition phase breakdown (`open`, `fetch+hash`, `decomp+write`, `final-hash`) and total throughput to identify bottlenecks.
 
 ---
 

@@ -64,7 +64,7 @@ Unlike many extraction tools, otaripper **verifies output images by default** an
 
 ## Feature Comparison
 
-| Feature | otaripper v3.6 | payload-dumper-go | payload_dumper (Python) |
+| Feature | otaripper v3.7 | payload-dumper-go | payload_dumper (Python) |
 | :--- | :---: | :---: | :---: |
 | **Output verification** | ✅ SHA-256 | ❌ | ❌ |
 | **Remote HTTP Streaming** | ✅ (Parallel) | ❌ | ❌ |
@@ -95,12 +95,13 @@ Unlike many extraction tools, otaripper **verifies output images by default** an
 
 otaripper automatically detects CPU capabilities and selects the optimal execution path.
 
-Version **3.6.0** delivers high-throughput extraction with fault-protected SIMD non-temporal memory streaming, Zstandard (`zstd`) payload support (minor version 10 update engine format used in Vivo, iQOO, and modern OTAs), local/remote EDL firmware & directory scanning, smart metadata parsing, parallel chunked Remote HTTP Streaming, and massive I/O savings:
+Version **3.7.0** delivers high-throughput extraction with pipelined SHA-256 verification, reusable bulk Zstandard (`zstd`) decompression, SIMD non-temporal memory streaming (`AVX-512` / `AVX2` / `SSE4.1` / `SSE2` / `NEON`), local/remote `payload.bin` and EDL ARB inspection, smart metadata parsing, 1-RTT parallel chunked Remote HTTP Streaming, and massive I/O savings:
 
-* **Hardware-Protected SIMD Streaming**: Alignment-safe non-temporal stores (`vmovntdq` on AVX-512 / AVX2) bypass CPU cache pollution for gigabyte-scale partition writes with zero risk of CPU alignment faults.
+* **Pipelined Verification & Bulk Zstd Reuse**: Computes partition SHA-256 digests incrementally across monotonic operations while writes finish, and reuses thread-local `zstd::bulk::Decompressor` buffers for zero-allocation single-extent decompression.
+* **Hardware-Protected SIMD Streaming**: Alignment-safe non-temporal stores (`vmovntdq` on AVX-512 / AVX2) with cache-aware thresholds bypass CPU cache pollution for gigabyte-scale partition writes with zero risk of CPU alignment faults.
 * **Resilient RAM & Container Adaptation**: Dynamically checks physical RAM to choose between zero-copy memory decompression and localized disk streaming, with graceful fallbacks in minimal containers lacking `/proc`.
 * **Zstandard (`zstd`) Decompression**: Full support for Android update engine minor version 10 operations (`REPLACE_ZSTD`), enabling fast, streamable extraction of modern zstd-compressed OTAs (e.g. Vivo, iQOO) directly into single-extent zero-copy memory maps or SIMD worker pools.
-* **Parallel HTTP Streaming**: Extract specific partitions directly from a remote URL! otaripper intelligently streams only the required byte-ranges over the network, using multiple parallel 8MB chunked requests to saturate your bandwidth.
+* **Parallel HTTP Streaming (1-RTT Init & Keep-Alive Cache)**: Extracts specific partitions directly from a remote URL using parallel 8 MiB chunked `Range` requests, initial 1-RTT ZIP head+tail pre-fetching (`CachingHttpReader`), and sliding miss caching.
 * **Network Resilience**: Built-in automatic retries with exponential backoff and real-time offline detection. Never fail an extraction due to a temporary connection drop again.
 * **Smart Firmware Metadata**: Automatically parses OS Version and Security Patches from the ZIP, printing a beautiful info banner and using the OS version to dynamically name the output extraction folder.
 * **Direct ZIP Memory Mapping**: Bypasses the traditional temp-file extraction step for `STORED` OTA zips, mapping the internal `payload.bin` straight from the disk using a zero-copy offset.
@@ -140,14 +141,14 @@ For architectural details, see [TECHNICAL.md](TECHNICAL.md)
 
 Prebuilt packaged archives are available on the [Releases](https://github.com/syedinsaf/otaripper/releases) page. Download the archive matching your platform:
 
-* **Windows (MSVC):** `otaripper-vX.Y.Z-windows-msvc-x86_64.zip`
-* **Windows (GNU):** `otaripper-vX.Y.Z-windows-gnu-x86_64.zip`
-* **Linux (glibc):** `otaripper-vX.Y.Z-linux-x86_64.tar.gz`
-* **Linux (static/musl):** `otaripper-vX.Y.Z-linux-static-x86_64.tar.gz`
-* **Linux (ARM64):** `otaripper-vX.Y.Z-linux-arm64.tar.gz`
-* **macOS (Intel):** `otaripper-vX.Y.Z-macos-x86_64.tar.gz`
-* **macOS (Apple Silicon):** `otaripper-vX.Y.Z-macos-arm64.tar.gz`
-* **Android / Termux (ARM64):** `otaripper-vX.Y.Z-android-arm64.zip`
+* **Windows (MSVC):** `otaripper-X.Y.Z-windows-msvc-x86_64.zip`
+* **Windows (GNU):** `otaripper-X.Y.Z-windows-gnu-x86_64.zip`
+* **Linux (glibc):** `otaripper-X.Y.Z-linux-x86_64.tar.gz`
+* **Linux (static/musl):** `otaripper-X.Y.Z-linux-static-x86_64.tar.gz`
+* **Linux (ARM64):** `otaripper-X.Y.Z-linux-arm64.tar.gz`
+* **macOS (Intel):** `otaripper-X.Y.Z-macos-x86_64.tar.gz`
+* **macOS (Apple Silicon):** `otaripper-X.Y.Z-macos-arm64.tar.gz`
+* **Android / Termux (ARM64):** `otaripper-X.Y.Z-android-arm64.zip`
 
 Once extracted, you will find the main executable cleanly named **`otaripper`** (or `otaripper.exe` on Windows).
 
@@ -157,7 +158,7 @@ Once extracted, you will find the main executable cleanly named **`otaripper`** 
 
 otaripper releases follow a "Gold Standard" two-layer checksum architecture:
 1. **Download Verification:** The release page hosts a master `checksums.txt` file containing hashes for all `.tar.gz` and `.zip` archives.
-2. **Binary Verification:** Upon extracting the archive, you will find an `otaripper-vX.Y.Z.sha256` file enclosed alongside the executables. Run `sha256sum -c *.sha256` in your terminal to instantly verify the integrity of the extracted binaries.
+2. **Binary Verification:** Upon extracting the archive, you will find an `otaripper-X.Y.Z-<platform>.sha256` file enclosed alongside the executables. Run `sha256sum -c *.sha256` in your terminal to instantly verify the integrity of the extracted binaries.
 
 ### Windows (winget)
 
@@ -177,20 +178,21 @@ winget upgrade syedinsaf.otaripper
 
 ### Arch Linux (AUR)
 
-otaripper is available on the AUR:
+otaripper is available on the AUR as two packages:
 
 ```bash
-paru -S otaripper        # build from source (recommended)
-paru -S otaripper-bin    # prebuilt glibc binary
-
-yay -S otaripper
+# Prebuilt static musl binary (x86_64, zero runtime dependencies, no compile — recommended)
+paru -S otaripper-bin
+# or
 yay -S otaripper-bin
+
+# Build natively from source (x86_64 & aarch64, links system xz/glibc, requires rust)
+paru -S otaripper
+# or
+yay -S otaripper
 ```
 
-If `otaripper-bin` fails to run due to libc/runtime issues, use the
-fully static musl build from GitHub Releases:
-
-[https://github.com/syedinsaf/otaripper/releases](https://github.com/syedinsaf/otaripper/releases)
+Both packages provide `otaripper` and conflict cleanly so you can switch between them anytime. Other targets (such as Lite builds) are available on [GitHub Releases](https://github.com/syedinsaf/otaripper/releases).
 
 ---
 
@@ -240,10 +242,12 @@ Disable automatic folder opening:
 otaripper ota.zip -n
 ```
 
-Analyze Qualcomm bootloader Anti-Rollback (ARB) metadata (accepts `.img`, `.bin`, `.zip` archives, or directories):
+Analyze Qualcomm bootloader Anti-Rollback (ARB) metadata (accepts `.img`/`.elf` images, raw `payload.bin`, `.zip` OTA/EDL archives, HTTP URLs, or directories):
 
 ```bash
 otaripper arb update.zip
+# or raw payload.bin
+otaripper arb payload.bin
 # or directories
 otaripper arb CPH2583_EDL_Folder/
 ```
@@ -364,10 +368,9 @@ A helper script is provided to:
 - clean up all intermediate files
 
 #### Requirements
-- `curl`
-- `unzip`
-- A C toolchain (gcc / clang)
-- Rust (installed automatically if missing)
+- A C toolchain (`gcc` / `clang`)
+- Rust (installed automatically via `rustup` if missing; `curl` needed if installing Rust or downloading source)
+- `curl` & `unzip` (only when downloading from GitHub; `--local` / local checkout detection needs neither)
 
 #### Usage
 
@@ -376,6 +379,8 @@ chmod +x build.sh
 ./build.sh
 ```
 
+Optional flags: `./build.sh --lite` (builds `otaripper-lite` without remote HTTP streaming), `./build.sh --local` (builds from the current local checkout), or `./build.sh --ref v3.7.0` (builds a specific tag/branch).
+
 Output binary:
 After running `build.sh`, a new folder named `otaripper-native`
 will be created **in the same directory where `build.sh` is located**.
@@ -383,6 +388,7 @@ will be created **in the same directory where `build.sh` is located**.
 
 ```text
 otaripper-native/otaripper
+# or otaripper-native/otaripper-lite (with --lite)
 ```
 
 ---
@@ -412,7 +418,7 @@ Then run:
 .\build.ps1
 ```
 
-Optional flags: `.\build.ps1 -Lite` (builds `otaripper-lite.exe` without remote HTTP streaming), `.\build.ps1 -Local` (builds from the current local checkout), or `.\build.ps1 -Ref v3.6.0` (builds a specific tag/branch).
+Optional flags: `.\build.ps1 -Lite` (builds `otaripper-lite.exe` without remote HTTP streaming), `.\build.ps1 -Local` (builds from the current local checkout), or `.\build.ps1 -Ref v3.7.0` (builds a specific tag/branch).
 
 Output binary:
 After running `build.ps1`, a new folder named `otaripper-native`
@@ -440,7 +446,7 @@ Testing, bug reports, and performance feedback are welcome.
 Please include:
 
 * OS, CPU, RAM
-* otaripper version (e.g. 3.6.0)
+* otaripper version (e.g. 3.7.0)
 * OTA size and format
 * logs or error messages if available
 
