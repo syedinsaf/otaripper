@@ -21,7 +21,8 @@ This release delivers major throughput improvements across local and remote pipe
   * Replaced unmaintained `chrono` with `jiff 1.1.0` and updated dependencies (`zip 9.9.0`, `sysinfo 0.40.5`).
   * Added `--local`, `--lite`, `--ref`, and compiler/`curl`/`unzip` preflight checks to `build.sh` and hardened `build.ps1`.
   * Expanded CI with `rustfmt`, `clippy -D warnings`, `--locked`, and `--no-default-features` test coverage across Linux, Windows, macOS, and Android.
-  * Added `aur/otaripper/PKGBUILD` and `aur/otaripper-bin/PKGBUILD` templates and fixed AUR automated publishing (`GITHUB_TOKEN` auth, `\r`-safe SSH keys, explicit `UserKnownHostsFile`).
+  * Added `aur/otaripper/PKGBUILD` (`options=('!lto')`, `makedepends=('cargo')`) and `aur/otaripper-bin/PKGBUILD` templates and fixed AUR automated publishing (`GITHUB_TOKEN` auth, `\r`-safe SSH keys, explicit `UserKnownHostsFile`).
+  * Automated AUR, Winget, and Crates.io publishing directly at the end of tag releases (`workflow_call` from `build-release.yaml`).
 
 ---
 

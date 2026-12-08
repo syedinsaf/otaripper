@@ -186,7 +186,7 @@ paru -S otaripper-bin
 # or
 yay -S otaripper-bin
 
-# Build natively from source (x86_64 & aarch64, links system xz/glibc, requires rust)
+# Build natively from source (x86_64 & aarch64, links system xz/glibc, requires cargo/rust)
 paru -S otaripper
 # or
 yay -S otaripper
