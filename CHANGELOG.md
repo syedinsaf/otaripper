@@ -1,5 +1,18 @@
 # Changelog
 
+## **Unreleased**
+
+### Nested Factory Image ZIP Support
+
+* Added support for **Google factory image ZIPs** where the raw `.img` files live inside a nested `image-*.zip`.
+  * Auto-detects the nested factory image archive when an outer ZIP does not contain `payload.bin`.
+  * Supports `-l` to list available `.img` images and `-p boot,init_boot` (with or without `.img`) to extract selected images; no `-p` extracts all `.img` entries.
+  * Works for local files and remote HTTP URLs. STORED nested archives are read in place with HTTP Range requests/memory mapping; compressed nested archives fall back to a temporary file.
+  * Supports `--print-hash`, `--sanity`, `--stats`, `--output-dir`, and `-n` for factory image extraction.
+* Existing OTA ZIP / `payload.bin` extraction behavior is unchanged.
+
+---
+
 ## **otaripper v3.7.0** (2026-12-08)
 
 ### Pipelined Extraction & Verification, 1-RTT HTTP Streaming, Raw `payload.bin` ARB & CI/AUR Automation

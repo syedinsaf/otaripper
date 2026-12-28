@@ -67,6 +67,11 @@ pub enum PayloadSource {
     },
 }
 
+pub(crate) enum InputSource {
+    Payload(PayloadSource, Option<HashMap<String, String>>),
+    Factory(super::factory::FactoryInput),
+}
+
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 struct PartitionPtr(*mut u8);
@@ -296,6 +301,9 @@ impl<'a> Extractor<'a> {
           • Extract only specific partitions:\n\
               otaripper update.zip -p boot,init_boot,vendor_boot\n\
         \n\
+          • Extract images from a factory ZIP (nested image-*.zip):\n\
+              otaripper factory.zip -p boot,init_boot\n\
+        \n\
           • Scan bootloader for ARB metadata:\n\
               otaripper arbscan xbl_config.img\n\
         \n\
@@ -315,12 +323,12 @@ impl<'a> Extractor<'a> {
             None
         };
 
-        let (payload_source, metadata) = {
+        let input_source = {
             #[cfg(feature = "remote")]
             if let Some((_url, client, base_offset)) = preopened_remote {
                 let src =
                     self.fetch_remote_manifest_with_client(payload_path_str, client, base_offset)?;
-                (src, None)
+                InputSource::Payload(src, None)
             } else {
                 self.open_payload_file(payload_path_str, need_metadata)?
             }
@@ -328,6 +336,13 @@ impl<'a> Extractor<'a> {
             {
                 let _ = preopened_remote;
                 self.open_payload_file(payload_path_str, need_metadata)?
+            }
+        };
+
+        let (payload_source, metadata) = match input_source {
+            InputSource::Payload(source, metadata) => (source, metadata),
+            InputSource::Factory(factory) => {
+                return super::factory::run(self, factory);
             }
         };
 
@@ -1919,11 +1934,7 @@ impl<'a> Extractor<'a> {
         )
     }
 
-    fn open_payload_file(
-        &self,
-        path_str: &str,
-        need_metadata: bool,
-    ) -> Result<(PayloadSource, Option<HashMap<String, String>>)> {
+    fn open_payload_file(&self, path_str: &str, need_metadata: bool) -> Result<InputSource> {
         use sysinfo::System;
         use tempfile::NamedTempFile;
 
@@ -1961,6 +1972,15 @@ impl<'a> Extractor<'a> {
                     if need_metadata {
                         metadata = crate::cmd::metadata::extract_metadata_from_zip(&mut archive);
                     }
+                    if archive.by_name("payload.bin").is_err() {
+                        spinner.set_message("Checking for nested factory image ZIP...");
+                        if let Some(factory) =
+                            super::factory::try_open_remote(path_str, &client, &mut archive)?
+                        {
+                            spinner.finish_and_clear();
+                            return Ok(InputSource::Factory(factory));
+                        }
+                    }
                     let zipfile = archive
                         .by_name("payload.bin")
                         .context("Your ZIP URL does not contain payload.bin")?;
@@ -1983,7 +2003,7 @@ impl<'a> Extractor<'a> {
                 )?;
                 spinner.finish_and_clear();
 
-                return Ok((
+                return Ok(InputSource::Payload(
                     PayloadSource::Remote {
                         manifest_buf,
                         url: path_str.to_string(),
@@ -2047,7 +2067,7 @@ impl<'a> Extractor<'a> {
                     let base_offset = zipfile.data_start().ok_or_else(|| anyhow::anyhow!("Failed to determine the starting byte offset of payload.bin inside the ZIP"))?;
                     // SAFETY: Read-only mapping of an input archive opened exclusively for reading.
                     let mmap = unsafe { Mmap::map(&file) }.context("failed to mmap zip file")?;
-                    return Ok((
+                    return Ok(InputSource::Payload(
                         PayloadSource::MappedOffset(mmap, base_offset as usize),
                         metadata,
                     ));
@@ -2094,7 +2114,10 @@ impl<'a> Extractor<'a> {
                     let mmap = unsafe { Mmap::map(temp_file.as_file()) }
                         .context("Failed to mmap streamed payload")?;
 
-                    return Ok((PayloadSource::Temp(mmap, temp_file), metadata));
+                    return Ok(InputSource::Payload(
+                        PayloadSource::Temp(mmap, temp_file),
+                        metadata,
+                    ));
                 }
 
                 // RAM PATH: Small enough to fit comfortably in memory
@@ -2102,7 +2125,11 @@ impl<'a> Extractor<'a> {
                 zipfile
                     .read_to_end(&mut buffer)
                     .context("Failed to read payload.bin from ZIP into RAM")?;
-                return Ok((PayloadSource::Owned(buffer), metadata));
+                return Ok(InputSource::Payload(PayloadSource::Owned(buffer), metadata));
+            }
+
+            if let Some(factory) = super::factory::try_open_local(path, &mut archive)? {
+                return Ok(InputSource::Factory(factory));
             }
         }
 
@@ -2111,7 +2138,7 @@ impl<'a> Extractor<'a> {
         let mmap = unsafe { Mmap::map(&file) }
             .with_context(|| format!("failed to mmap raw payload file: {path:?}"))?;
 
-        Ok((PayloadSource::Mapped(mmap), None))
+        Ok(InputSource::Payload(PayloadSource::Mapped(mmap), None))
     }
 
     fn open_partition_file(
@@ -2364,7 +2391,7 @@ impl<'a> Extractor<'a> {
         Ok(ExtentLayout::NonMonotonic)
     }
 
-    fn create_partition_dir(
+    pub(super) fn create_partition_dir(
         &self,
         metadata: Option<&std::collections::HashMap<String, String>>,
     ) -> Result<(PathBuf, bool)> {
@@ -2404,7 +2431,10 @@ impl<'a> Extractor<'a> {
     }
 
     /// Calculate and display the total size of the extracted folder
-    fn display_extracted_folder_size(&self, partition_dir: impl AsRef<Path>) -> Result<()> {
+    pub(super) fn display_extracted_folder_size(
+        &self,
+        partition_dir: impl AsRef<Path>,
+    ) -> Result<()> {
         let dir_path = partition_dir.as_ref();
 
         // Calculate total size recursively
@@ -2473,7 +2503,7 @@ impl<'a> Extractor<'a> {
     }
 
     /// Automatically open the extracted folder in the default file manager
-    fn open_extracted_folder(&self, partition_dir: impl AsRef<Path>) -> Result<()> {
+    pub(super) fn open_extracted_folder(&self, partition_dir: impl AsRef<Path>) -> Result<()> {
         let dir_path = partition_dir.as_ref();
 
         // Only attempt to open if the directory exists
