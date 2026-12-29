@@ -4,18 +4,16 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use zip::ZipArchive;
 
+/// Reads firmware metadata from a LOCAL path: either a directory of EDL files,
+/// or a ZIP archive containing `version_info.txt` /
+/// `META-INF/com/android/metadata` / `payload_properties.txt`.
+///
+/// Remote URLs are deliberately not handled here. The only caller
+/// (`arbscan::run`) reaches this function from an `else if path.is_dir()`
+/// branch, and a string beginning with `http://` can never be an existing
+/// directory, so a URL branch would be unreachable. Remote ZIP metadata is
+/// fetched separately by `extract_metadata_from_zip` in the extraction path.
 pub fn fetch_metadata(path_str: &str) -> Option<HashMap<String, String>> {
-    if path_str.starts_with("http://") || path_str.starts_with("https://") {
-        #[cfg(feature = "remote")]
-        {
-            return fetch_remote(path_str);
-        }
-        #[cfg(not(feature = "remote"))]
-        {
-            return None;
-        }
-    }
-
     let path = Path::new(path_str);
     if path.is_dir() {
         let mut metadata = HashMap::new();
@@ -47,27 +45,6 @@ pub fn fetch_metadata(path_str: &str) -> Option<HashMap<String, String>> {
     if &magic == b"PK\x03\x04" {
         let reader = std::io::BufReader::with_capacity(256 * 1024, &file);
         let mut archive = ZipArchive::new(reader).ok()?;
-        return extract_metadata_from_zip(&mut archive);
-    }
-
-    None
-}
-
-#[cfg(feature = "remote")]
-fn fetch_remote(url: &str) -> Option<HashMap<String, String>> {
-    let client = crate::remote::build_http_client().ok()?;
-
-    // Suppress the spinner to keep it clean and inline with normal extraction
-    let spinner = indicatif::ProgressBar::hidden();
-
-    let mut reader = crate::remote::CachingHttpReader::new(client, url, &spinner).ok()?;
-
-    let mut magic = [0u8; 4];
-    reader.read_exact(&mut magic).ok()?;
-    reader.seek(std::io::SeekFrom::Start(0)).ok()?;
-
-    if &magic == b"PK\x03\x04" {
-        let mut archive = ZipArchive::new(&mut reader).ok()?;
         return extract_metadata_from_zip(&mut archive);
     }
 
