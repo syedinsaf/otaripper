@@ -859,6 +859,13 @@ impl<'a> Extractor<'a> {
 
         if let Ok(mut state) = cleanup_state.lock() {
             state.files.clear();
+            // Extraction succeeded: the output directory and its images are now
+            // the user's data, not partial artifacts. Clearing `files` alone is
+            // not enough, because the panic hook below still consults
+            // `dir_is_new` and would `remove_dir_all` the finished output on any
+            // later panic. Mark the directory as owned by the user so neither
+            // the hook nor handle_critical_error can delete it.
+            state.dir_is_new = false;
         }
 
         Ok(())
@@ -952,6 +959,12 @@ impl<'a> Extractor<'a> {
             None
         };
 
+        // Non-temporal streaming stores bypass the cache, which is right for
+        // large copies but wrong when verification is on: post_process_partition
+        // re-reads this mmap to compute SHA-256, and NT stores would have
+        // evicted exactly the data the hasher needs. So small verified
+        // partitions stay cache-resident; unverified or large partitions may
+        // use NT stores (see commit 7234a6b).
         let allow_nt = self.cmd.no_verify || partition_len >= NT_MIN_PARTITION_SIZE;
 
         let ctx = Arc::new(WorkerContext {
@@ -1180,8 +1193,37 @@ impl<'a> Extractor<'a> {
                         let op_slice: Option<&[u8]> = if let Some(ref buf) = batch_buf {
                             let len = op.data_length.unwrap_or(0) as usize;
                             if len > 0 {
-                                let rel = (op.data_offset.unwrap_or(0) - batch.data_start) as usize;
-                                Some(&buf[rel..rel + len])
+                                // Batch coalescing (can_merge above) guarantees
+                                // ops in a batch are contiguous from data_start,
+                                // so these checks cannot fail today. They are
+                                // kept because data_offset/data_length come from
+                                // an untrusted manifest; a future change to the
+                                // batching logic must not turn an arithmetic
+                                // slip into an out-of-bounds slice.
+                                let off = op.data_offset.unwrap_or(0);
+                                let Some(rel) = off.checked_sub(batch.data_start) else {
+                                    Self::record_worker_error(
+                                        &ctx,
+                                        anyhow::anyhow!("op data range outside batch buffer"),
+                                    );
+                                    return;
+                                };
+                                let rel = rel as usize;
+                                let Some(end) = rel.checked_add(len) else {
+                                    Self::record_worker_error(
+                                        &ctx,
+                                        anyhow::anyhow!("op data range overflows batch buffer"),
+                                    );
+                                    return;
+                                };
+                                let Some(slice) = buf.get(rel..end) else {
+                                    Self::record_worker_error(
+                                        &ctx,
+                                        anyhow::anyhow!("op data slice past end of batch buffer"),
+                                    );
+                                    return;
+                                };
+                                Some(slice)
                             } else {
                                 None
                             }
@@ -2152,7 +2194,8 @@ impl<'a> Extractor<'a> {
             .and_then(|info| info.size)
             .context("unable to determine output file size")?;
 
-        let filename = Path::new(&update.partition_name).with_extension("img");
+        let filename = Path::new(&Self::sanitize_partition_name(&update.partition_name)?)
+            .with_extension("img");
         let path: PathBuf = partition_dir.as_ref().join(filename);
 
         let mmap = {
@@ -2195,8 +2238,16 @@ impl<'a> Extractor<'a> {
             file.set_len(partition_len)?;
 
             // SAFETY: File is newly created with create_new(true) and pre-sized to partition_len.
-            unsafe { MmapMut::map_mut(&file) }
-                .with_context(|| format!("failed to mmap file: {path:?}"))?
+            unsafe { MmapMut::map_mut(&file) }.with_context(|| {
+                // The output file has already been created and sized, but the
+                // caller only records it in CleanupState *after* this function
+                // returns Ok. Without removing it here, a failed mmap (e.g. an
+                // attacker-controlled enormous declared partition size) leaks a
+                // stray image into the user's output directory that no cleanup
+                // path will ever reclaim.
+                let _ = fs::remove_file(&path);
+                format!("failed to mmap file: {path:?}")
+            })?
         };
 
         let partition = Arc::new(mmap);
@@ -2290,8 +2341,8 @@ impl<'a> Extractor<'a> {
         Ok((ptr, len))
     }
 
-    // Same as verify_sha256, but returns the computed digest on success so it can be reused.
-    fn verify_sha256_returning(&self, data: &[u8], exp_hash: &[u8]) -> Result<[u8; 32]> {
+    /// Verifies that `data` hashes to `exp_hash`.
+    fn verify_sha256(&self, data: &[u8], exp_hash: &[u8]) -> Result<()> {
         let got = digest(&SHA256, data);
         ensure!(
             got.as_ref() == exp_hash,
@@ -2299,13 +2350,6 @@ impl<'a> Extractor<'a> {
             hex::encode(exp_hash),
             hex::encode(got.as_ref())
         );
-        let mut out = [0u8; 32];
-        out.copy_from_slice(got.as_ref());
-        Ok(out)
-    }
-
-    fn verify_sha256(&self, data: &[u8], exp_hash: &[u8]) -> Result<()> {
-        self.verify_sha256_returning(data, exp_hash)?;
         Ok(())
     }
 
@@ -2562,9 +2606,48 @@ impl<'a> Extractor<'a> {
                     | Type::BrotliBsdiff
                     | Type::Lz4diffBsdiff
                     | Type::Puffdiff
-                    | Type::Zucchini)
+                    | Type::Zucchini
+                    | Type::Bsdiff
+                    | Type::Lz4diffPuffdiff)
             )
         })
+    }
+
+    /// Validates a manifest-supplied `partition_name` before it is used to build
+    /// an output path.
+    ///
+    /// `partition_name` comes from an untrusted protobuf manifest. Joining it
+    /// onto the output directory is unsafe as-is:
+    ///
+    /// * `"../evil"` escapes the output directory via parent traversal.
+    /// * `"/tmp/evil"` is absolute, so `Path::join` discards the base
+    ///   directory entirely and writes outside it.
+    ///
+    /// The file is created and written before any hash is verified, so a
+    /// malicious OTA would otherwise be able to create arbitrary files
+    /// anywhere the user can write.
+    ///
+    /// Only a single bare filename component is accepted (no separators, no
+    /// `.`, `..`, or empty). `Type::Move` is deliberately NOT treated as an
+    /// incremental marker: unlike the BSDIFF/puffdiff family it can legally
+    /// appear in a full (non-delta) manifest as an internal copy, so flagging
+    /// it would wrongly reject full OTAs.
+    fn sanitize_partition_name(name: &str) -> Result<String> {
+        ensure!(
+            !name.is_empty() && name != "." && name != "..",
+            "invalid partition name in manifest: {name:?}"
+        );
+        ensure!(
+            !name.contains('/') && !name.contains('\\'),
+            "partition name in manifest must be a single file name, got {name:?}"
+        );
+        // Reject NUL and other control characters that could truncate or
+        // mangle the path on any platform.
+        ensure!(
+            !name.chars().any(|c| c.is_control()),
+            "partition name in manifest contains control characters: {name:?}"
+        );
+        Ok(name.to_string())
     }
 }
 
@@ -2724,5 +2807,145 @@ mod tests {
 
         let full_digest = digest(&SHA256, &data);
         assert_eq!(inc_digest.as_ref(), full_digest.as_ref());
+    }
+
+    // ---- [A1] regression: manifest partition_name must not escape the output dir ----
+
+    #[test]
+    fn test_sanitize_partition_name_rejects_traversal() {
+        // Absolute paths: Path::join would discard the base directory entirely.
+        for bad in ["/tmp/evil", "/etc/passwd", "/"] {
+            assert!(
+                Extractor::sanitize_partition_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+
+        // Relative traversal.
+        for bad in ["../evil", "../../evil", "a/../../evil", ".."] {
+            assert!(
+                Extractor::sanitize_partition_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+
+        // Any separator, on either platform.
+        for bad in ["a/b", "a\\b", "sub/dir/boot"] {
+            assert!(
+                Extractor::sanitize_partition_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+
+        // Degenerate and control-character names.
+        for bad in ["", ".", "a\0b", "a\nb", "boot\u{1}"] {
+            assert!(
+                Extractor::sanitize_partition_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sanitize_partition_name_accepts_real_partitions() {
+        // Real-world partition names must still work, including the odd ones
+        // that legitimately contain dots, dashes and parentheses.
+        for good in [
+            "boot",
+            "init_boot",
+            "vendor_boot",
+            "system_ext",
+            "odm",
+            "product",
+            "socmodem",
+            "bluetooth.spu",
+            "vendor-kernel",
+            "CPCPILog",
+            "a",
+        ] {
+            let out = Extractor::sanitize_partition_name(good)
+                .unwrap_or_else(|e| panic!("{good:?} should be accepted: {e}"));
+            assert_eq!(out, good);
+        }
+    }
+
+    #[test]
+    fn test_sanitized_partition_name_stays_inside_output_dir() {
+        // The actual invariant that matters: whatever the manifest claims, the
+        // joined path must remain inside partition_dir.
+        let out_dir = std::path::Path::new("/tmp/otaripper-unit-test/output");
+        for hostile in ["/tmp/PWNED", "../../evil", "a/b", "..", ".", ""] {
+            let name = match Extractor::sanitize_partition_name(hostile) {
+                Ok(n) => n,
+                Err(_) => continue, // rejected outright: also safe
+            };
+            let joined = out_dir.join(std::path::Path::new(&name).with_extension("img"));
+            assert!(
+                joined.starts_with(out_dir),
+                "{hostile:?} produced an escaping path: {}",
+                joined.display()
+            );
+        }
+    }
+
+    // ---- [A2] regression: delta-only op types must be detected as incremental ----
+
+    #[test]
+    fn test_is_incremental_partition_detects_all_delta_ops() {
+        use crate::proto::chromeos_update_engine::InstallOperation;
+
+        let delta_types = [
+            Type::SourceCopy,
+            Type::SourceBsdiff,
+            Type::BrotliBsdiff,
+            Type::Lz4diffBsdiff,
+            Type::Puffdiff,
+            Type::Zucchini,
+            Type::Bsdiff,
+            Type::Lz4diffPuffdiff,
+        ];
+        for t in delta_types {
+            let p = PartitionUpdate {
+                partition_name: "system".to_string(),
+                operations: vec![InstallOperation {
+                    r#type: t as i32,
+                    ..InstallOperation::default()
+                }],
+                ..PartitionUpdate::default()
+            };
+            assert!(
+                Extractor::is_incremental_partition(&p),
+                "{t:?} should be recognised as incremental"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_incremental_partition_accepts_full_ops() {
+        use crate::proto::chromeos_update_engine::InstallOperation;
+
+        // Full-image op types must NOT be flagged as incremental.
+        let full_types = [
+            Type::Replace,
+            Type::ReplaceBz,
+            Type::ReplaceXz,
+            Type::ReplaceZstd,
+            Type::Zero,
+            Type::Discard,
+        ];
+        for t in full_types {
+            let p = PartitionUpdate {
+                partition_name: "system".to_string(),
+                operations: vec![InstallOperation {
+                    r#type: t as i32,
+                    ..InstallOperation::default()
+                }],
+                ..PartitionUpdate::default()
+            };
+            assert!(
+                !Extractor::is_incremental_partition(&p),
+                "{t:?} should NOT be flagged as incremental"
+            );
+        }
     }
 }

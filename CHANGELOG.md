@@ -23,7 +23,7 @@ This release delivers major throughput improvements across local and remote pipe
   * Added **pipelined incremental SHA-256 verification** (`Monotonic` extent layouts), computing digests progressively as operations finish instead of stalling until post-processing.
   * Added thread-local `zstd::bulk::Decompressor` reuse for zero-allocation single-extent `REPLACE_ZSTD` decompression.
   * Added weight-based Rayon grain batching for small operations and detailed `--stats` timing phases (`open`, `fetch+hash`, `decomp+write`, `final-hash`).
-  * Unrolled non-temporal and zero-check SIMD loops, gated large non-temporal writes using L3 cache heuristics, and added **SSE4.1** and **ARM64 NEON** SIMD execution paths.
+  * Unrolled non-temporal and zero-check SIMD loops, gated large non-temporal writes on copy size (1 MiB threshold) and partition size (64 MiB floor), and added **SSE4.1** plus LLVM-auto-vectorized **ARM64 NEON** execution paths.
 * **Remote HTTP Streaming & Metadata Reuse**
   * Overhauled `CachingHttpReader` for **1-RTT** head+tail initialization with keep-alive-friendly response draining and a sliding miss buffer.
   * Reused single hardened HTTP clients and shared ZIP/metadata reads across extraction and ARB inspection.
@@ -31,7 +31,7 @@ This release delivers major throughput improvements across local and remote pipe
   * Added direct **raw `payload.bin` (`CrAU`)** scanning (local and HTTP URLs) alongside OTA ZIPs, EDL ZIPs, ELF images, and directories.
   * Added upfront remote ZIP `STORED` checks, `checked_add` ELF bounds protection, 32 KiB ELF segment metadata read cap (`HASH_READ_LIMIT`), device-model prefix deduplication in JSON filenames, and visible `arb` alias in `--help`.
 * **Toolchain, Dependencies, Build & CI**
-  * Replaced unmaintained `chrono` with `jiff 1.1.0` and updated dependencies (`zip 9.9.0`, `sysinfo 0.40.5`).
+  * Replaced unmaintained `chrono` with `jiff 1.1.0` and updated dependencies (`zip 9.10.1`, `sysinfo 0.40.5`).
   * Added `--local`, `--lite`, `--ref`, and compiler/`curl`/`unzip` preflight checks to `build.sh` and hardened `build.ps1`.
   * Expanded CI with `rustfmt`, `clippy -D warnings`, `--locked`, and `--no-default-features` test coverage across Linux, Windows (including native `aarch64-pc-windows-msvc` ARM64 builds on `windows-11-arm` with `+crt-static`), macOS, and Android.
   * Added `aur/otaripper/PKGBUILD` (`options=('!lto')`, `makedepends=('cargo')`) and `aur/otaripper-bin/PKGBUILD` templates and fixed AUR automated publishing (`GITHUB_TOKEN` auth, `\r`-safe SSH keys, explicit `UserKnownHostsFile`).

@@ -14,8 +14,11 @@ exclude = [
   ".cargo/",
   ".github/",
   ".gitignore",
+  "aur/",
   "build.ps1",
   "build.sh",
+  "CHANGELOG.md",
+  "TECHNICAL.md",
   "output/",
 ]
 
@@ -41,11 +44,11 @@ mimalloc = "3.7.3"
 prost = "0.14.6"
 rayon = "1.12.0"
 ring = "0.17.14"
-sysinfo = "0.40.3"
+sysinfo = "0.40.5"
 tempfile = "3.27.0"
 liblzma = "0.4.8"
 zstd = "0.14.4"
-zip = { version = "9.5.1", default-features = false, features = [
+zip = { version = "9.10.1", default-features = false, features = [
   "deflate",
   "bzip2",
   "zstd",
