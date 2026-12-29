@@ -70,7 +70,7 @@ Unlike many extraction tools, otaripper **verifies output images by default** an
 | **Remote HTTP Streaming**     | ✅ Parallel (1-RTT Init)          | ❌                 | ❌                      |
 | **Network Error Recovery**    | ✅ Auto-Resume & Backoff          | ❌                 | ❌                      |
 | **Zstd Compressed Payloads**  | ✅ Minor v10 (Vivo / iQOO)        | ❌                 | ❌                      |
-| **SIMD Acceleration**         | ✅ AVX-512 / AVX2 / SSE4.1 / NEON | ❌                 | ❌                      |
+| **SIMD Acceleration**         | ✅ AVX-512 / AVX2 / SSE4.1 / SSE2 | ❌                 | ❌                      |
 | **Qualcomm ARB Analysis**     | ✅ OTA / Raw Payload / EDL        | ❌                 | ❌                      |
 | **Firmware Metadata Parsing** | ✅ Banner + Folder Naming         | ❌                 | ❌                      |
 | **Corrupt Image Detection**   | ✅ Sanity Checks                  | ❌                 | ❌                      |
@@ -95,10 +95,10 @@ Unlike many extraction tools, otaripper **verifies output images by default** an
 
 otaripper automatically detects CPU capabilities and selects the optimal execution path.
 
-Version **3.7.0** delivers high-throughput extraction with pipelined SHA-256 verification, reusable bulk Zstandard (`zstd`) decompression, SIMD non-temporal memory streaming (`AVX-512` / `AVX2` / `SSE4.1` / `SSE2` / `NEON`), local/remote `payload.bin` and EDL ARB inspection, smart metadata parsing, 1-RTT parallel chunked Remote HTTP Streaming, and massive I/O savings:
+Version **3.7.0** delivers high-throughput extraction with pipelined SHA-256 verification, reusable bulk Zstandard (`zstd`) decompression, SIMD non-temporal memory streaming (`AVX-512` / `AVX2` / `SSE4.1` / `SSE2`, plus LLVM-auto-vectorized NEON on `aarch64`), local/remote `payload.bin` and EDL ARB inspection, smart metadata parsing, 1-RTT parallel chunked Remote HTTP Streaming, and massive I/O savings:
 
 * **Pipelined Verification & Bulk Zstd Reuse**: Computes partition SHA-256 digests incrementally across monotonic operations while writes finish, and reuses thread-local `zstd::bulk::Decompressor` buffers for zero-allocation single-extent decompression.
-* **Hardware-Protected SIMD Streaming**: Alignment-safe non-temporal stores (`vmovntdq` on AVX-512 / AVX2) with cache-aware thresholds bypass CPU cache pollution for gigabyte-scale partition writes with zero risk of CPU alignment faults.
+* **Hardware-Protected SIMD Streaming**: Alignment-safe non-temporal stores (`vmovntdq` on AVX-512 / AVX2) gated on copy size (1 MiB) and partition size (64 MiB) bypass CPU cache pollution for gigabyte-scale partition writes with zero risk of CPU alignment faults.
 * **First-Class ARM64 & Windows 11 on ARM Support**: Native `aarch64` builds across Windows 11 ARM64 (Snapdragon X / Copilot+ PCs with `+crt-static`), macOS Apple Silicon, Linux ARM64, and Android Termux — leveraging hardware ARMv8 SHA-256 crypto acceleration and LLVM-vectorized NEON SIMD paths with zero emulation overhead.
 * **Resilient RAM & Container Adaptation**: Dynamically checks physical RAM to choose between zero-copy memory decompression and localized disk streaming, with graceful fallbacks in minimal containers lacking `/proc`.
 * **Zstandard (`zstd`) Decompression**: Full support for Android update engine minor version 10 operations (`REPLACE_ZSTD`), enabling fast, streamable extraction of modern zstd-compressed OTAs (e.g. Vivo, iQOO) directly into single-extent zero-copy memory maps or SIMD worker pools.

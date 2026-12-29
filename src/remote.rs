@@ -317,10 +317,21 @@ impl CachingHttpReader {
                             "Server didn't return file size, can't seek this remote file.",
                         )?;
                         let head_size = CACHE_SIZE.min(length);
-                        let tail_size = CACHE_SIZE.min(length);
                         head_buf.reserve(head_size as usize);
 
-                        pb.set_length(head_size + tail_size);
+                        // The declared total must equal what the two prefetch
+                        // phases actually fetch. The old code summed two
+                        // independently capped sizes (`2 * min(CACHE_SIZE, length)`),
+                        // which overcounts whenever the file is shorter than the
+                        // cap: the head and tail then cover the same bytes, so the
+                        // bar was given a total it could never reach and stalled at
+                        // 50% forever. The tail phase begins at
+                        // `max(length - CACHE_SIZE, head_len)` -- mirroring
+                        // tail_start below -- so its contribution is
+                        // `length - tail_start`, and head+tail always sums to the
+                        // real byte count without double-counting the overlap.
+                        let prefetch_tail_start = length.saturating_sub(CACHE_SIZE).max(head_size);
+                        pb.set_length(head_size + length.saturating_sub(prefetch_tail_start));
                         pb.set_style(
                             ProgressStyle::with_template("{spinner:.cyan.bold} {msg} [{bar:30.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})")
                                 .unwrap()
