@@ -3,7 +3,7 @@
 This document provides detailed technical information about **otaripper’s** architecture, design decisions, and implementation details.
 
 > **v3.7.0 Note:**
-> This release introduces pipelined incremental SHA-256 verification across monotonic extents, thread-local `zstd::bulk::Decompressor` reuse, weight-based Rayon op batching, per-phase `--stats` instrumentation (`open`, `fetch+hash`, `decomp+write`, `final-hash`), unrolled SSE4.1/NEON/AVX SIMD paths with L3-aware non-temporal gating, native Windows 11 ARM64 (`aarch64-pc-windows-msvc` with `+crt-static` and `windows-11-arm` CI) + multi-arch Winget support, 1-RTT `CachingHttpReader` ZIP streaming with sliding miss caching, raw `payload.bin` (`CrAU`) ARB inspection with 32 KiB bounded ELF segment reads (`HASH_READ_LIMIT`), `jiff 1.1.0` timestamping (replacing `chrono`), `--local`/`--lite` `build.sh` enhancements, and automated AUR/multi-platform `--locked` CI workflows.
+> This release introduces pipelined incremental SHA-256 verification across monotonic extents, thread-local `zstd::bulk::Decompressor` reuse, weight-based Rayon op batching, per-phase `--stats` instrumentation (`open`, `fetch+hash`, `decomp+write`, `final-hash`), unrolled SSE4.1/AVX SIMD paths with size-gated non-temporal stores (1 MiB threshold, 64 MiB partition floor), native Windows 11 ARM64 (`aarch64-pc-windows-msvc` with `+crt-static` and `windows-11-arm` CI) + multi-arch Winget support, 1-RTT `CachingHttpReader` ZIP streaming with sliding miss caching, raw `payload.bin` (`CrAU`) ARB inspection with 32 KiB bounded ELF segment reads (`HASH_READ_LIMIT`), `jiff 1.1.0` timestamping (replacing `chrono`), `--local`/`--lite` `build.sh` enhancements, and automated AUR/multi-platform `--locked` CI workflows.
 
 ---
 
@@ -425,7 +425,7 @@ No partial or ambiguous state is ever left behind.
 
 1. Memory-mapped I/O (Files and Zip Offsets)
 2. Contention-free parallelism & weight-based small-op batching
-3. SIMD acceleration (`AVX-512` / `AVX2` / `SSE4.1` / `SSE2` / `NEON`) & L3-gated non-temporal stores
+3. SIMD acceleration (`AVX-512` / `AVX2` / `SSE4.1` / `SSE2`, plus LLVM-auto-vectorized NEON on `aarch64`) & size-gated non-temporal stores
 4. Pipelined incremental SHA-256 verification & bulk Zstandard context reuse
 5. Extent coalescing & 1-RTT remote ZIP initialization (`CachingHttpReader`)
 
