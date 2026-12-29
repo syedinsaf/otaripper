@@ -147,6 +147,11 @@ pub mod install_operation {
         /// On minor version 10 or newer, these operations are supported:
         ///
         /// Replace destination extents w/ attached zstd data.
+        ///
+        /// NOTE: this value does NOT exist in upstream AOSP
+        /// update_metadata.proto (whose enum ends at LZ4DIFF_PUFFDIFF = 13).
+        /// It is an otaripper extension added in PR #48 to support zstd
+        /// payloads. Do not remove it when syncing with upstream.
         ReplaceZstd = 14,
     }
     impl Type {
