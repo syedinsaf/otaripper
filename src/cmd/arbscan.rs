@@ -15,7 +15,17 @@ fn find_files_in_dir(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        // Use symlink_metadata so a symlink pointing at an ancestor (or at
+        // itself) is NOT followed. Path::is_dir follows links, which let a
+        // crafted directory recurse unboundedly: the kernel eventually returns
+        // ENAMETOOLONG so the walk usually ends in a clean error, but with a
+        // larger stack frame it overflows instead, and with several loops the
+        // paths grow exponentially and the scan effectively hangs.
+        let is_dir = entry
+            .file_type()
+            .map(|t| t.is_dir())
+            .unwrap_or_else(|_| path.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false));
+        if is_dir {
             find_files_in_dir(&path, files)?;
         } else {
             files.push(path);
@@ -769,6 +779,69 @@ fn do_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- [A3] regression: symlink loops must not cause unbounded recursion ----
+
+    #[test]
+    fn find_files_in_dir_does_not_follow_directory_symlinks() {
+        let root = std::env::temp_dir().join("otaripper_arbscan_symlink_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("xbl_config.img"), b"x").unwrap();
+        std::fs::write(root.join("sub").join("inner.img"), b"y").unwrap();
+
+        // A self-referential symlink. Before the fix, is_dir() followed this
+        // and recursion descended forever.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, root.join("selfloop")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(root.join("selfloop"), b"z").unwrap();
+
+        let mut files = Vec::new();
+        // Must terminate rather than overflow the stack or hang.
+        find_files_in_dir(&root, &mut files).unwrap();
+
+        // Real files are still collected.
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.contains(&"xbl_config.img".to_string()));
+        assert!(names.contains(&"inner.img".to_string()));
+
+        // The symlink is never traversed, so no path contains it more than once.
+        let escaped: Vec<_> = files
+            .iter()
+            .filter(|p| {
+                let s = p.to_string_lossy();
+                s.matches("selfloop").count() > 1
+            })
+            .collect();
+        assert!(escaped.is_empty(), "symlink was followed: {escaped:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_files_in_dir_terminates_on_mutual_symlink_loop() {
+        let root = std::env::temp_dir().join("otaripper_arbscan_mutual_loop_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        #[cfg(unix)]
+        {
+            // a -> b, b -> a : a classic two-node loop.
+            std::os::unix::fs::symlink(root.join("b"), root.join("a")).unwrap();
+            std::os::unix::fs::symlink(root.join("a"), root.join("b")).unwrap();
+
+            let mut files = Vec::new();
+            find_files_in_dir(&root, &mut files).unwrap();
+            // Both are symlinks-to-directories, so neither is recursed into.
+            assert_eq!(files.len(), 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn json_filename_deduplicates_model_prefix() {
