@@ -1443,28 +1443,51 @@ mod regression_tests {
         zw.finish().unwrap();
     }
 
-    /// Locate the real `otaripper` binary. Under `cargo test`, `current_exe()`
-    /// points at the lib test harness (which does not parse CLI args), so we
-    /// must find the sibling `otaripper` executable. Search upward from the
-    /// current exe for a `target/<profile>/otaripper`, preferring an env hint.
-    /// Never fall back to a PATH lookup: a stale system-wide install would
-    /// silently test the wrong binary.
+    /// Locate the real `otaripper` binary to run as a subprocess. Under
+    /// `cargo test`, `current_exe()` points at the lib test harness (which does
+    /// not parse CLI args), so we must find the actual binary built for this
+    /// crate. We resolve it from `CARGO_MANIFEST_DIR` (the project root, set by
+    /// cargo for every test) and search the release and debug target dirs for
+    /// the current target triple, falling back to the default `target/` dir.
+    /// We deliberately never walk up from the harness exe or consult PATH: both
+    /// can resolve to a stale, unrelated binary and silently test the wrong
+    /// build.
     fn otaripper_bin() -> PathBuf {
-        let exe = std::env::current_exe().unwrap();
-        let mut dir = Some(exe.as_path());
-        // Walk up looking for a target/<profile>/otaripper sibling.
-        while let Some(d) = dir {
-            let candidate = d.join(if cfg!(windows) {
-                "otaripper.exe"
-            } else {
-                "otaripper"
-            });
-            if candidate.exists() && candidate.is_file() {
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo for tests");
+        let target_dir = std::path::Path::new(&manifest_dir).join("target");
+        let exe_name = if cfg!(windows) {
+            "otaripper.exe"
+        } else {
+            "otaripper"
+        };
+
+        // Candidate target dirs, most-specific first. `--target <triple>` puts
+        // builds under target/<triple>/<profile>; a plain `cargo test` uses
+        // target/<profile>.
+        let mut candidates = Vec::new();
+        // If a target triple was specified (cargo test --target <triple>),
+        // builds land under target/<triple>/<profile>; check those first.
+        if let Ok(target_triple) = std::env::var("CARGO_BUILD_TARGET") {
+            for profile in ["release", "debug"] {
+                candidates.push(target_dir.join(&target_triple).join(profile).join(exe_name));
+            }
+        }
+        // Fall back to the default target/<profile> layout.
+        for profile in ["release", "debug"] {
+            candidates.push(target_dir.join(profile).join(exe_name));
+        }
+
+        for candidate in candidates {
+            if candidate.is_file() {
                 return candidate;
             }
-            dir = d.parent();
         }
-        panic!("could not locate the otaripper binary next to the test exe");
+        panic!(
+            "could not locate the otaripper binary under {}; build it first \
+             (cargo build --release)",
+            target_dir.display()
+        );
     }
 
     /// Run the extraction in a fresh subprocess and assert it succeeds.
