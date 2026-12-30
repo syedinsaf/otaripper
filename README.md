@@ -283,7 +283,9 @@ Disable automatic folder opening:
 otaripper ota.zip -n
 ```
 
-Analyze Qualcomm bootloader Anti-Rollback (ARB) metadata (accepts `.img`/`.elf` images, raw `payload.bin`, `.zip` OTA/EDL archives, HTTP URLs, or directories):
+Analyze Qualcomm bootloader Anti-Rollback (ARB) metadata (accepts `.img`/`.elf` images, raw `payload.bin`, `.zip` OTA/EDL/factory archives, HTTP URLs, or directories). ARB is checked across all present signed bootloader partitions (`xbl_config`, `tz`, `xbl`, `abl`, `uefi`, `hyp`, `keymaster`, `xbl_ramdump`) and the highest parseable index is reported. The parser handles hash-table v8 headers, classic layouts, and embedded ELF64 images inside multi-image containers.
+
+> **ARB implementation credits:** otaripper's original ARB scanner was implemented by **Syed Insaf**. The multi-partition and newer-layout detection enhancements are informed by **Bartixxx32**'s [OnePlus-antirollchecker](https://github.com/Bartixxx32/OnePlus-antirollchecker) and the original `xbl_config` ARB extraction concept from **Jonas Salo (koaaN)**'s [arbextract](https://github.com/koaaN/arbextract).
 
 ```bash
 otaripper arb update.zip
@@ -309,6 +311,7 @@ OEM Metadata
   Major Version : 3
   Minor Version : 0
   ARB Index     : 1
+  Partition     : xbl_config
 
 Write JSON output? [y/N]: y
 Device model      : PJZ110

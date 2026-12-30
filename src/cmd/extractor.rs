@@ -520,9 +520,21 @@ impl<'a> Extractor<'a> {
                 .partitions
                 .iter()
                 .any(|p| &p.partition_name == partition)
+                && !self.cmd.ignore_missing_partitions
             {
                 bail!("partition \"{}\" not found in manifest", partition);
             }
+        }
+        if !self.cmd.partitions.is_empty()
+            && !manifest
+                .partitions
+                .iter()
+                .any(|p| self.cmd.partitions.contains(&p.partition_name))
+        {
+            bail!(
+                "none of the requested partitions were found in manifest: {}",
+                self.cmd.partitions.join(", ")
+            );
         }
         // Sort partitions by size (descending).
         // Processing larger partitions first improves threadpool utilization and
@@ -2734,6 +2746,7 @@ mod tests {
             no_open: true,
             positional_payload: None,
             quiet: true,
+            ignore_missing_partitions: false,
         };
         let ext = Extractor { cmd: &cmd };
         let make_op = |start, num| InstallOperation {

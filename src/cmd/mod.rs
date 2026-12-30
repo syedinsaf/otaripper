@@ -121,6 +121,11 @@ pub struct Cmd {
     /// Internal flag to suppress output
     #[clap(skip)]
     pub(super) quiet: bool,
+
+    /// Internal flag: ignore requested partitions that are not present
+    /// (used by multi-partition ARB scanning to extract whichever candidates exist)
+    #[clap(skip)]
+    pub(super) ignore_missing_partitions: bool,
 }
 
 impl Cmd {
