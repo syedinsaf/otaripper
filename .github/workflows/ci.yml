@@ -17,10 +17,44 @@ env:
 
 jobs:
 # =========================
+# Change Detection
+# =========================
+# Docs-only changes (README, CHANGELOG, TECHNICAL, etc.) cannot affect the
+# build or tests, so the heavy matrix jobs are skipped when nothing but
+# documentation changed. The filter diffs against the actual base ref, so a
+# PR that renames a source file or bundles a code change with docs still runs
+# the full matrix.
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            code: |
+              '**/*.rs'
+              '**/Cargo.toml'
+              '**/Cargo.lock'
+              '.github/workflows/**'
+              '.github/dependabot.yml'
+              'build.sh'
+              'build.ps1'
+              'aur/**'
+
+# =========================
 # Linux Matrix
 # =========================
   linux:
     name: ${{ matrix.name }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -104,6 +138,8 @@ jobs:
 # =========================
   android:
     name: Android (ARM64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -161,6 +197,8 @@ jobs:
 # =========================
   windows:
     name: ${{ matrix.name }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -222,6 +260,8 @@ jobs:
 # =========================
   macos:
     name: ${{ matrix.name }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     strategy:
       fail-fast: false
