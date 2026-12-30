@@ -2,3 +2,13 @@
 /.idea
 /otaripper-native
 /otaripper-native-build
+
+# Test artifacts (large Google factory/OTA ZIPs, benchmark outputs)
+/.bench/
+/cubs-*.zip
+/cubs-*/
+/extracted_*
+/remote-verify-*
+/verify-*
+/bench-out
+tz_inspect/

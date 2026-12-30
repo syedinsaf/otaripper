@@ -196,17 +196,17 @@ fn parsed_from_segment(
 ) -> Option<ParsedArb> {
     let common_qti = header.common.checked_add(header.qti)?;
 
-    // The hash header has a 4-byte prefix before the version field. Legacy
-    // (v7 and older) headers are 40 bytes; v8 adds an extra 16-byte field.
-    // Measured from the version field, the OEM metadata therefore starts at
-    // +36 for legacy and +52 for v8.
-    let proper_off = header
+    // OEM metadata offset depends on hash-table version:
+    // - v8+: +52 bytes from version field (adds 16-byte field)
+    // - v7 and older: +36 bytes from version field
+    let expected_offset = if header.version >= 8 { 52 } else { 36 };
+    let expected_off = header
         .offset
-        .checked_add(if header.version >= 8 { 52 } else { 36 })?
+        .checked_add(expected_offset)?
         .checked_add(common_qti)?;
-    if let Some((major, minor, arb, reserved)) = read_record(seg, proper_off)
+    if let Some((major, minor, arb, reserved)) = read_record(seg, expected_off)
         && plausible_record(major, minor, arb, reserved)
-        && (header.version < 8 || major >= 1)
+        && major >= 1
     {
         return Some(ParsedArb {
             major,
@@ -217,34 +217,16 @@ fn parsed_from_segment(
         });
     }
 
-    let classic_off = header
-        .offset
-        .checked_add(HASH_HDR_SIZE)?
-        .checked_add(common_qti)?;
-    if let Some((major, minor, arb, reserved)) = read_record(seg, classic_off)
-        && plausible_record(major, minor, arb, reserved)
-    {
-        return Some(ParsedArb {
-            major,
-            minor,
-            arb,
-            hash_offset,
-            hash_size,
-        });
-    }
-
-    // Some newer layouts shift the OEM record by an extra 16-byte hash-table
-    // entry. Records are 16-byte aligned, so scan at that granularity and
-    // require a real major version while in this fallback path.
-    let limit = seg
-        .len()
-        .saturating_sub(16)
-        .min(classic_off.saturating_add(0x400));
-    let mut pos = classic_off.checked_add(16)?;
-    while pos <= limit {
-        if let Some((major, minor, arb, reserved)) = read_record(seg, pos)
-            && (1..=MAX_MAJOR).contains(&major)
+    // For v7 and older, also try the classic offset (header size + common + qti)
+    // as a fallback. v8+ should not use this path.
+    if header.version < 8 {
+        let classic_off = header
+            .offset
+            .checked_add(HASH_HDR_SIZE)?
+            .checked_add(common_qti)?;
+        if let Some((major, minor, arb, reserved)) = read_record(seg, classic_off)
             && plausible_record(major, minor, arb, reserved)
+            && major >= 1
         {
             return Some(ParsedArb {
                 major,
@@ -254,8 +236,8 @@ fn parsed_from_segment(
                 hash_size,
             });
         }
-        pos = pos.checked_add(16)?;
     }
+
     None
 }
 
