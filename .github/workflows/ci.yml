@@ -42,6 +42,7 @@ jobs:
               '**/*.rs'
               '**/Cargo.toml'
               '**/Cargo.lock'
+              '.cargo/**'
               '.github/workflows/**'
               '.github/dependabot.yml'
               'build.sh'
