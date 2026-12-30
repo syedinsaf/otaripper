@@ -111,7 +111,6 @@ fn run_child(args: &[&str]) {
     let exe = otaripper_bin();
     let out = Command::new(&exe)
         .args(args)
-        .env("OTARIPPER_REGRESSION_CHILD", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -403,7 +402,6 @@ fn zip_without_payload_or_factory_fails_cleanly() {
             out.to_str().unwrap(),
             "-n",
         ])
-        .env("OTARIPPER_REGRESSION_CHILD", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
