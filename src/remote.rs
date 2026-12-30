@@ -66,6 +66,16 @@ fn mark_offline(msg: &str) {
     }
 }
 
+/// Message shown while retrying a failed request. Distinguishes DNS resolution
+/// failures from generic connection loss so the user sees an actionable hint.
+fn offline_message(err: &reqwest::Error) -> &'static str {
+    if err.is_dns() {
+        "DNS resolution failed, checking network..."
+    } else {
+        "connection lost, waiting to resume..."
+    }
+}
+
 /// pulls a specific partition chunk over HTTP with aggressive retries
 /// Fakes the progress bar bytes so it matches the uncompressed disk writes (keeps UI smooth)
 pub fn fetch_http_chunk(
@@ -123,6 +133,20 @@ pub fn fetch_http_chunk(
     }
 
     Ok(buf)
+}
+
+/// Public wrapper around [`fetch_range_with_retries`] for callers outside this
+/// module (e.g. the factory nested-archive tail scan).
+pub fn fetch_range_with_retries_public(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    buf: &mut [u8],
+    pb: &ProgressBar,
+    ratio: f64,
+) -> anyhow::Result<()> {
+    fetch_range_with_retries(client, url, start, end, buf, pb, ratio)
 }
 
 fn fetch_range_with_retries(
@@ -231,8 +255,8 @@ fn fetch_range_with_retries(
                     }
                 }
             }
-            Err(_) => {
-                mark_offline("connection lost, waiting to resume...");
+            Err(e) => {
+                mark_offline(offline_message(&e));
             }
         }
 
@@ -383,12 +407,12 @@ impl CachingHttpReader {
                         break;
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     pb.set_message(
                         Style::new()
                             .bold()
                             .yellow()
-                            .apply_to("connection lost, waiting to resume...")
+                            .apply_to(offline_message(&e))
                             .to_string(),
                     );
                 }
@@ -453,12 +477,12 @@ impl CachingHttpReader {
                             }
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         pb.set_message(
                             Style::new()
                                 .bold()
                                 .yellow()
-                                .apply_to("connection lost, waiting to resume...")
+                                .apply_to(offline_message(&e))
                                 .to_string(),
                         );
                     }
