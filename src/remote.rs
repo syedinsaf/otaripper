@@ -34,6 +34,17 @@ pub fn build_http_client() -> anyhow::Result<reqwest::blocking::Client> {
         builder.hickory_dns(use_hickory)
     };
 
+    // reqwest 0.13 defaults to rustls-platform-verifier, which on Android expects
+    // a JVM-side initializer that doesn't exist in standalone native CLI usage.
+    // Use the bundled Mozilla root store on Android so HTTPS works everywhere.
+    #[cfg(target_os = "android")]
+    let builder = {
+        let certs = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok());
+        builder.tls_certs_only(certs)
+    };
+
     builder.build().context("Failed to build HTTP client")
 }
 
