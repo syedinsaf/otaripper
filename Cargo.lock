@@ -1390,6 +1390,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tempfile",
+ "webpki-root-certs",
  "zip",
  "zstd",
 ]
