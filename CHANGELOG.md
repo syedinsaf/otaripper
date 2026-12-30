@@ -1,15 +1,33 @@
 # Changelog
 
-## **Unreleased**
+## **otaripper v3.8.0** (2026-12-31)
 
-### Nested Factory Image ZIP Support
+### Google Factory Image ZIP Support, Parallel Factory Extraction & Security Hardening
 
-* Added support for **Google factory image ZIPs** where the raw `.img` files live inside a nested `image-*.zip`.
-  * Auto-detects the nested factory image archive when an outer ZIP does not contain `payload.bin`.
-  * Supports `-l` to list available `.img` images and `-p boot,init_boot` (with or without `.img`) to extract selected images; no `-p` extracts all `.img` entries.
-  * Works for local files and remote HTTP URLs. STORED nested archives are read in place with HTTP Range requests/memory mapping; compressed nested archives fall back to a temporary file.
-  * Supports `--print-hash`, `--sanity`, `--stats`, `--output-dir`, and `-n` for factory image extraction.
-* Existing OTA ZIP / `payload.bin` extraction behavior is unchanged.
+This release adds first-class support for Google factory image ZIPs, including nested `image-*.zip` archives and bare inner archives, with parallel extraction and full flag support (`-l`, `-p`, `--print-hash`, `--sanity`, `--stats`). It also hardens extraction paths against malicious archive entries and refreshes key dependencies.
+
+* **Factory Image ZIP Support**
+  * Added support for **Google factory image ZIPs** where the raw `.img` files live inside a nested `image-*.zip`.
+    * Auto-detects the nested factory image archive when an outer ZIP does not contain `payload.bin`.
+    * Supports bare inner archives (`image-*.zip` passed directly, raw `.img` entries at the top level).
+    * Supports `-l` to list available `.img` images and `-p boot,init_boot` (with or without `.img`) to extract selected images; no `-p` extracts all `.img` entries.
+    * Works for local files and remote HTTP URLs. STORED nested archives are read in place with HTTP Range requests/memory mapping; compressed nested archives fall back to a temporary file.
+    * Supports `--print-hash`, `--sanity`, `--stats`, `--output-dir`, and `-n` for factory image extraction.
+  * Added **parallel factory extraction** (`-t`) with per-worker archive readers, plus tail-scan detection for archives whose nested entries are not immediately visible.
+  * Existing OTA ZIP / `payload.bin` extraction behavior is unchanged.
+* **Security & Hardening**
+  * Sanitized partition names and hardened extraction paths against traversal (`../`), control characters, and resource-fork entries (`._*`, `__MACOSX/`, `META-INF`).
+  * Enforced the `1-256` thread count bound on the factory path, matching the payload path; `0` and unset still mean auto-detect.
+* **Dependencies**
+  * Updated `reqwest` to 0.13 (aws-lc-rs TLS provider, platform certificate store via rustls-platform-verifier) and `clap` to 4.6.10.
+  * Updated `zip` to 9.10.1, `mimalloc` to 3.7.3, plus patch-level dependency group updates.
+* **Testing & CI**
+  * Moved the 9 end-to-end regression tests to `tests/` and replaced the fragile filesystem binary search with cargo's `CARGO_BIN_EXE_otaripper`.
+  * Removed the redundant pre-test release build step from CI; added a Homebrew tap workflow with install documentation.
+
+### Credits
+
+Special thanks to **Jean Rivera** for the nested factory image ZIP extraction feature (#72) and extensive validation and correctness feedback.
 
 ---
 
