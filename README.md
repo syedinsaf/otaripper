@@ -46,7 +46,7 @@ For in-depth architecture and performance details, see [TECHNICAL.md](TECHNICAL.
 
 ## Overview
 
-**otaripper** extracts partitions from Android OTA packages (`payload.bin` or full OTA `.zip` files).
+**otaripper** extracts partitions from Android OTA packages (`payload.bin` or full OTA `.zip` files) and also supports Google factory image ZIPs with a nested `image-*.zip` containing raw `.img` files.
 
 The tool is written in Rust and prioritizes:
 
@@ -242,12 +242,25 @@ Extract selected partitions:
 otaripper ota.zip -p boot,vendor_boot,init_boot
 ```
 
+Extract specific images from a **factory image ZIP** (including Google factory packages whose `image-*.zip` is nested inside the outer ZIP). Partition names may be given with or without `.img`:
+
+```bash
+otaripper factory.zip -l
+otaripper factory.zip -p boot,init_boot
+```
+
 🌐 **Remote HTTP Streaming (Zero-Download Extraction):**
 
 Extract specific partitions directly from a web URL without downloading the full OTA package!
 
 ```bash
 otaripper https://android.googleapis.com/packages/ota-api/package.zip -p boot,init_boot
+```
+
+Factory image ZIPs can also be streamed directly from a URL; only the selected `.img` entries are downloaded/decompressed from the nested image archive:
+
+```bash
+otaripper https://dl.google.com/developers/android/CANARY/images/factory/cubs_beta-zp11.261016.008-factory-901257f0.zip -p boot
 ```
 
 Print hashes:

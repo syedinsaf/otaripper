@@ -270,11 +270,21 @@ pub struct CachingHttpReader {
     tail_start: u64,
     miss_buf: Vec<u8>,
     miss_start: u64,
+    miss_cache_size: u64,
 }
 
 impl CachingHttpReader {
     pub fn length(&self) -> u64 {
         self.length
+    }
+
+    /// Override the read-ahead window used for cache misses.
+    ///
+    /// Larger windows reduce the number of HTTP Range requests when streaming
+    /// nested archives sequentially, at the cost of fetching extra bytes on
+    /// isolated seeks.
+    pub fn set_miss_cache_size(&mut self, size: u64) {
+        self.miss_cache_size = size.max(1);
     }
 
     pub fn new(
@@ -470,6 +480,7 @@ impl CachingHttpReader {
             tail_start,
             miss_buf: Vec::new(),
             miss_start: 0,
+            miss_cache_size: MISS_CACHE_SIZE,
         })
     }
 }
@@ -514,7 +525,7 @@ impl Read for CachingHttpReader {
         // so the underlying HTTP/1.1 connection stays alive in the pool.
         let remaining_in_file = self.length - self.pos;
         let fetch_len = (buf.len() as u64)
-            .max(MISS_CACHE_SIZE)
+            .max(self.miss_cache_size)
             .min(remaining_in_file) as usize;
         let fetch_end = self.pos + fetch_len as u64 - 1;
 
@@ -575,6 +586,7 @@ mod tests {
             tail_start: 1000,
             miss_buf: vec![],
             miss_start: 0,
+            miss_cache_size: MISS_CACHE_SIZE,
         };
 
         // SeekFrom::Start

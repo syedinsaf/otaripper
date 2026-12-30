@@ -1,5 +1,6 @@
 pub mod arbscan;
 pub mod extractor;
+pub(crate) mod factory;
 pub mod metadata;
 pub mod simd;
 
@@ -155,6 +156,7 @@ const FRIENDLY_HELP: &str = color_print::cstr!(
   <cyan>•</cyan> List remote/local partitions:             <cyan>otaripper</cyan> <yellow>-l</yellow> <bright-white>update.zip</bright-white>
   <cyan>•</cyan> Extract all partitions:                   <cyan>otaripper</cyan> <bright-white>update.zip</bright-white>
   <cyan>•</cyan> Extract specific partitions:              <cyan>otaripper</cyan> <bright-white>update.zip</bright-white> <yellow>-p</yellow> <bright-white>boot,init_boot,vendor_boot</bright-white>
+  <cyan>•</cyan> Extract images from factory ZIP:          <cyan>otaripper</cyan> <bright-white>factory.zip</bright-white> <yellow>-p</yellow> <bright-white>boot,init_boot</bright-white>
   <cyan>•</cyan> Disable auto-open after extraction:       <cyan>otaripper</cyan> <bright-white>update.zip</bright-white> <yellow>-n</yellow>
   <cyan>•</cyan> Scan bootloader for ARB metadata:         <cyan>otaripper</cyan> <yellow>arbscan</yellow> <bright-white>xbl_config.img</bright-white>
 
