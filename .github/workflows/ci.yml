@@ -75,10 +75,6 @@ jobs:
           cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
           cargo clippy --no-default-features --all-targets --locked --target ${{ matrix.target }} -- -D warnings
 
-      - name: Build binary for regression tests
-        if: matrix.test == true
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
       - name: Run Unit Tests
         if: matrix.test == true
         run: |
@@ -197,10 +193,6 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build binary for regression tests
-        if: matrix.test == true
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
       - name: Run Unit Tests
         if: matrix.test == true
         run: |
@@ -253,9 +245,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-
-      - name: Build binary for regression tests
-        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Run Unit Tests
         run: |
