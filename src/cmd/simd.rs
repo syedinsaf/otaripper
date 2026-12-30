@@ -15,7 +15,6 @@ pub struct ExtentsWriter<'a, 'b> {
 }
 
 impl<'a, 'b> ExtentsWriter<'a, 'b> {
-    /// Create a new ExtentsWriter for writing to the given extents.
     pub(crate) fn new(extents: &'a mut [&'b mut [u8]], simd: CpuSimd, allow_nt: bool) -> Self {
         Self {
             extents,

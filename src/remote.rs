@@ -173,7 +173,7 @@ fn fetch_range_with_retries(
             .send()
         {
             Ok(mut resp) => {
-                // check If the server returns 200 OK, it ignored our Range request
+                // Check if the server returns 200 OK, it ignored our Range request
                 // and is trying to send the entire ROM, Bail gracefully!
                 if resp.status() == reqwest::StatusCode::OK {
                     bail!(
