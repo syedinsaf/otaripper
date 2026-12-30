@@ -125,6 +125,20 @@ pub fn fetch_http_chunk(
     Ok(buf)
 }
 
+/// Public wrapper around [`fetch_range_with_retries`] for callers outside this
+/// module (e.g. the factory nested-archive tail scan).
+pub fn fetch_range_with_retries_public(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    buf: &mut [u8],
+    pb: &ProgressBar,
+    ratio: f64,
+) -> anyhow::Result<()> {
+    fetch_range_with_retries(client, url, start, end, buf, pb, ratio)
+}
+
 fn fetch_range_with_retries(
     client: &reqwest::blocking::Client,
     url: &str,

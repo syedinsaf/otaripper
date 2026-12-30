@@ -2010,6 +2010,9 @@ impl<'a> Extractor<'a> {
                 let mut metadata = None;
                 if &magic == b"PK\x03\x04" {
                     spinner.set_message("Locating payload.bin inside remote ZIP...");
+                    // Capture the length before `archive` borrows `reader`, so
+                    // the bare-inner factory path can use it without a conflict.
+                    let remote_size = reader.length();
                     let mut archive = ZipArchive::new(&mut reader)?;
                     if need_metadata {
                         metadata = crate::cmd::metadata::extract_metadata_from_zip(&mut archive);
@@ -2019,6 +2022,16 @@ impl<'a> Extractor<'a> {
                         if let Some(factory) =
                             super::factory::try_open_remote(path_str, &client, &mut archive)?
                         {
+                            spinner.finish_and_clear();
+                            return Ok(InputSource::Factory(factory));
+                        }
+                        // No nested archive, but the remote file might itself be
+                        // a bare inner `image-*.zip` with raw .img entries.
+                        if let Some(factory) = super::factory::try_open_remote_self(
+                            path_str,
+                            &client,
+                            remote_size,
+                        )? {
                             spinner.finish_and_clear();
                             return Ok(InputSource::Factory(factory));
                         }
@@ -2170,7 +2183,12 @@ impl<'a> Extractor<'a> {
                 return Ok(InputSource::Payload(PayloadSource::Owned(buffer), metadata));
             }
 
-            if let Some(factory) = super::factory::try_open_local(path, &mut archive)? {
+            // No payload.bin? Try a nested factory image ZIP first, then the
+            // case where this file is itself a bare inner `image-*.zip`.
+            if let Some(factory) = super::factory::try_open(&file, &mut archive)? {
+                return Ok(InputSource::Factory(factory));
+            }
+            if let Some(factory) = super::factory::try_open_self(&file)? {
                 return Ok(InputSource::Factory(factory));
             }
         }
