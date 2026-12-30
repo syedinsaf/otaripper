@@ -305,7 +305,18 @@ pub(crate) struct FactoryInput {
 /// Build a rayon pool honoring `-t`/`--threads`. `None` or `0` uses rayon's
 /// global pool (all logical CPUs); `1..=256` builds a dedicated pool with
 /// exactly that many workers, matching the payload path's `get_threadpool`.
+/// Counts outside `1..=256` are rejected, mirroring the payload path's check.
 fn build_thread_pool(threads: Option<usize>) -> Result<Option<ThreadPool>> {
+    if let Some(t) = threads
+        && t != 0
+        && !(1..=256).contains(&t)
+    {
+        bail!(
+            "Thread count {t} is out of range.\n\
+             Valid range: 1–256\n\
+             Hint: Use 0 or leave -t unset to auto-detect (recommended).",
+        );
+    }
     let Some(t) = threads.filter(|&t| t > 0) else {
         return Ok(None);
     };
@@ -1314,6 +1325,10 @@ mod tests {
         assert_eq!(pool.current_num_threads(), 2);
         let pool = build_thread_pool(Some(1)).unwrap().unwrap();
         assert_eq!(pool.current_num_threads(), 1);
+        // Out-of-range counts are rejected, mirroring the payload path.
+        assert!(build_thread_pool(Some(257)).is_err());
+        assert!(build_thread_pool(Some(1000)).is_err());
+        assert!(build_thread_pool(Some(256)).is_ok());
     }
 
     /// Preserves the intent of the upstream `range_reader_limits_reads_and_seeks`

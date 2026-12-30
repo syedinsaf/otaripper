@@ -61,7 +61,7 @@ pub struct Cmd {
     )]
     pub(super) list: bool,
 
-    /// Number of threads to use during extraction
+    /// Worker threads for extraction (1-256, 0 or unset = auto-detect all CPUs)
     #[clap(long, short, value_name = "NUMBER")]
     pub(super) threads: Option<usize>,
 
