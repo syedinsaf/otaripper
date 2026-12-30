@@ -504,7 +504,7 @@ Pull requests should:
 
 otaripper benefits greatly from real-world testing and feedback.
 
-Special thanks to **Jean Rivera** for the nested factory image ZIP extraction
+Special thanks to [@jeanrivera](https://github.com/jeanrivera) for the nested factory image ZIP extraction
 feature (#72), along with extensive validation, edge-case testing, and
 correctness feedback.
 
