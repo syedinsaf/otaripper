@@ -25,14 +25,14 @@ exclude = [
 [dependencies]
 anyhow = "1.0.104"
 bzip2 = "0.6.1"
-reqwest = { version = ">=0.12.9, <0.13", default-features = false, features = [
+reqwest = { version = "0.13.5", default-features = false, features = [
   "blocking",
-  "rustls-tls-webpki-roots",
+  "rustls",
 ], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 jiff = "1.1.0"
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 color-print = "0.3.7"
 console = { version = "0.16.6", features = ["windows-console-colors"] }
 crossbeam-channel = "0.5.17"
@@ -62,9 +62,9 @@ libc = "0.2.189"
 [target.'cfg(target_env = "musl")'.dependencies]
 liblzma = { version = "0.4.8", features = ["static"] }
 
-# Android bypasses hickory-dns at runtime; only compile it on non-Android targets
+# Hickory-dns resolver for desktop platforms; Android uses system DNS
 [target.'cfg(not(target_os = "android"))'.dependencies]
-reqwest = { version = ">=0.12.9, <0.13", default-features = false, features = [
+reqwest = { version = "0.13.5", default-features = false, features = [
   "hickory-dns",
 ], optional = true }
 
@@ -91,4 +91,3 @@ debug = false
 panic = "abort"
 overflow-checks = true
 incremental = false
-

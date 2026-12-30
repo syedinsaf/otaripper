@@ -198,6 +198,7 @@ impl<R: Read + Seek> Seek for WindowReader<R> {
 /// stream position is therefore nested-archive-relative, and buffer index
 /// `i` corresponds to nested position `shift + i`. Keeping this translation
 /// separate is deliberate — an additive window cannot express it.
+#[cfg(feature = "remote")]
 struct TailView {
     buf: Vec<u8>,
     /// Nested-archive position of `buf[0]`.
@@ -205,6 +206,7 @@ struct TailView {
     pos: u64,
 }
 
+#[cfg(feature = "remote")]
 impl Read for TailView {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.pos < self.shift {
@@ -221,6 +223,7 @@ impl Read for TailView {
     }
 }
 
+#[cfg(feature = "remote")]
 impl Seek for TailView {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let new_pos = match pos {
@@ -261,9 +264,7 @@ pub(super) enum NestedSource {
     /// The input file *is* the factory archive itself (a bare inner
     /// `image-*.zip` with raw `.img` entries and no `payload.bin`). Workers
     /// memory-map the whole file and open it directly.
-    WholeFile {
-        mmap: Arc<Mmap>,
-    },
+    WholeFile { mmap: Arc<Mmap> },
     /// DEFLATED nested ZIP: decompressed once to this temp file. Workers open
     /// it directly. The `NamedTempFile` is held (not leaked) so the temp file
     /// is deleted when the source is dropped, including on error paths.
@@ -351,9 +352,7 @@ fn collect_nested_images(archive: &mut ZipArchive<BoxedReader>) -> Option<Vec<Im
 
 /// Shared image-collection logic: scan an open archive's central directory for
 /// `.img` entries, skipping unreadable entries and macOS resource forks.
-fn collect_images_from<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-) -> Option<Vec<ImageEntry>> {
+fn collect_images_from<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Option<Vec<ImageEntry>> {
     let mut images = Vec::new();
     for i in 0..archive.len() {
         // by_index_data reads only the central directory, so one corrupt local
@@ -416,11 +415,7 @@ fn open_nested(source: &NestedSource) -> Result<ZipArchive<BoxedReader>> {
             Ok(ZipArchive::new(Box::new(BufReader::new(f)) as BoxedReader)?)
         }
         #[cfg(feature = "remote")]
-        NestedSource::RemoteWholeFile {
-            url,
-            client,
-            size,
-        } => {
+        NestedSource::RemoteWholeFile { url, client, size } => {
             // The remote input file is the factory archive; each worker opens
             // its own full-range reader over the whole file.
             let hidden = ProgressBar::hidden();
@@ -510,9 +505,7 @@ type Candidate = (usize, u64, CompressionMethod, String);
 /// for example `factory/image-<build>.zip`). Results are sorted STORED-first
 /// (in-place, mmap-able), then largest, then by name. Unreadable or corrupt
 /// entries are skipped rather than aborting the whole scan.
-fn find_nested_candidates<R: Read + Seek>(
-    outer_archive: &mut ZipArchive<R>,
-) -> Vec<Candidate> {
+fn find_nested_candidates<R: Read + Seek>(outer_archive: &mut ZipArchive<R>) -> Vec<Candidate> {
     let mut candidates: Vec<Candidate> = Vec::new();
     for i in 0..outer_archive.len() {
         // by_index_data reads only the central directory; skip entries whose
@@ -1534,18 +1527,13 @@ mod regression_tests {
 
         let out = dir.path().join("out");
         fs::create_dir_all(&out).unwrap();
-        run_child(&[
-            ota.to_str().unwrap(),
-            "-o",
-            out.to_str().unwrap(),
-            "-n",
-        ]);
+        run_child(&[ota.to_str().unwrap(), "-o", out.to_str().unwrap(), "-n"]);
 
         let files = extracted_files(&out);
         assert_eq!(files.len(), 2, "expected boot.img and vendor.img");
         let names: Vec<String> = files
             .iter()
-        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert!(names.contains(&"boot.img".into()));
         assert!(names.contains(&"vendor.img".into()));
@@ -1770,7 +1758,12 @@ mod regression_tests {
         fs::create_dir_all(&out).unwrap();
         let exe = otaripper_bin();
         let child = Command::new(exe)
-            .args([zip_path.to_str().unwrap(), "-o", out.to_str().unwrap(), "-n"])
+            .args([
+                zip_path.to_str().unwrap(),
+                "-o",
+                out.to_str().unwrap(),
+                "-n",
+            ])
             .env("OTARIPPER_REGRESSION_CHILD", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

@@ -66,6 +66,16 @@ fn mark_offline(msg: &str) {
     }
 }
 
+/// Message shown while retrying a failed request. Distinguishes DNS resolution
+/// failures from generic connection loss so the user sees an actionable hint.
+fn offline_message(err: &reqwest::Error) -> &'static str {
+    if err.is_dns() {
+        "DNS resolution failed, checking network..."
+    } else {
+        "connection lost, waiting to resume..."
+    }
+}
+
 /// pulls a specific partition chunk over HTTP with aggressive retries
 /// Fakes the progress bar bytes so it matches the uncompressed disk writes (keeps UI smooth)
 pub fn fetch_http_chunk(
@@ -245,8 +255,8 @@ fn fetch_range_with_retries(
                     }
                 }
             }
-            Err(_) => {
-                mark_offline("connection lost, waiting to resume...");
+            Err(e) => {
+                mark_offline(offline_message(&e));
             }
         }
 
@@ -397,12 +407,12 @@ impl CachingHttpReader {
                         break;
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     pb.set_message(
                         Style::new()
                             .bold()
                             .yellow()
-                            .apply_to("connection lost, waiting to resume...")
+                            .apply_to(offline_message(&e))
                             .to_string(),
                     );
                 }
@@ -467,12 +477,12 @@ impl CachingHttpReader {
                             }
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         pb.set_message(
                             Style::new()
                                 .bold()
                                 .yellow()
-                                .apply_to("connection lost, waiting to resume...")
+                                .apply_to(offline_message(&e))
                                 .to_string(),
                         );
                     }

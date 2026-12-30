@@ -2027,11 +2027,9 @@ impl<'a> Extractor<'a> {
                         }
                         // No nested archive, but the remote file might itself be
                         // a bare inner `image-*.zip` with raw .img entries.
-                        if let Some(factory) = super::factory::try_open_remote_self(
-                            path_str,
-                            &client,
-                            remote_size,
-                        )? {
+                        if let Some(factory) =
+                            super::factory::try_open_remote_self(path_str, &client, remote_size)?
+                        {
                             spinner.finish_and_clear();
                             return Ok(InputSource::Factory(factory));
                         }
