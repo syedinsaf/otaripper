@@ -113,7 +113,7 @@ pub struct Cmd {
     )]
     pub(super) no_open: bool,
 
-    /// Positional argument for the payload file
+    /// OTA .zip, payload.bin, factory image ZIP, or HTTP URL to extract
     #[clap(value_hint = ValueHint::FilePath)]
     #[clap(index = 1, value_name = "PATH_OR_URL")]
     pub(super) positional_payload: Option<PathBuf>,
@@ -147,7 +147,7 @@ const FRIENDLY_HELP: &str = color_print::cstr!(
   <bold><bright-cyan>v{version}</bright-cyan></bold> <dim>│</dim> {about}
 
 <bold><bright-cyan>▸ QUICK START</bright-cyan></bold>
-  <cyan>•</cyan> Drag & drop an OTA <dim>.zip</dim> or <dim>payload.bin</dim> onto the executable.
+  <cyan>•</cyan> Drag & drop an OTA <dim>.zip</dim>, <dim>payload.bin</dim>, or factory <dim>.zip</dim> onto the executable.
   <cyan>•</cyan> Extract from local file:                 <cyan>otaripper</cyan> <bright-white>update.zip</bright-white>
   <cyan>•</cyan> Stream directly from URL:                <cyan>otaripper</cyan> <bright-white>https://example.com/ota.zip</bright-white>
 
@@ -157,6 +157,8 @@ const FRIENDLY_HELP: &str = color_print::cstr!(
   <cyan>•</cyan> Extract all partitions:                   <cyan>otaripper</cyan> <bright-white>update.zip</bright-white>
   <cyan>•</cyan> Extract specific partitions:              <cyan>otaripper</cyan> <bright-white>update.zip</bright-white> <yellow>-p</yellow> <bright-white>boot,init_boot,vendor_boot</bright-white>
   <cyan>•</cyan> Extract images from factory ZIP:          <cyan>otaripper</cyan> <bright-white>factory.zip</bright-white> <yellow>-p</yellow> <bright-white>boot,init_boot</bright-white>
+  <cyan>•</cyan> Extract a bare inner factory archive:     <cyan>otaripper</cyan> <bright-white>image-device.zip</bright-white> <yellow>-p</yellow> <bright-white>boot</bright-white>
+  <cyan>•</cyan> Stream a factory ZIP from URL:            <cyan>otaripper</cyan> <bright-white>https://example.com/factory.zip</bright-white> <yellow>-p</yellow> <bright-white>boot</bright-white>
   <cyan>•</cyan> Disable auto-open after extraction:       <cyan>otaripper</cyan> <bright-white>update.zip</bright-white> <yellow>-n</yellow>
   <cyan>•</cyan> Scan bootloader for ARB metadata:         <cyan>otaripper</cyan> <yellow>arbscan</yellow> <bright-white>xbl_config.img</bright-white>
 
