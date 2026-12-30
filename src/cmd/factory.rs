@@ -1468,9 +1468,29 @@ mod regression_tests {
         let mut candidates = Vec::new();
         // If a target triple was specified (cargo test --target <triple>),
         // builds land under target/<triple>/<profile>; check those first.
-        if let Ok(target_triple) = std::env::var("CARGO_BUILD_TARGET") {
+        // CARGO_BUILD_TARGET is not reliably set for the test harness, so also
+        // derive the triple from the harness path, which lives under
+        // target/[<triple>/]<profile>/build/otaripper/<hash>/out/.
+        let mut triples: Vec<String> = Vec::new();
+        if let Ok(t) = std::env::var("CARGO_BUILD_TARGET") {
+            triples.push(t);
+        }
+        let exe = std::env::current_exe().unwrap_or_default();
+        let mut d = exe.parent();
+        while let Some(cur) = d {
+            if let Some(n) = cur.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                // A target triple dir contains at least one '-' (e.g.
+                // x86_64-unknown-linux-gnu). Stop at the first such segment.
+                if n.contains('-') {
+                    triples.push(n);
+                    break;
+                }
+            }
+            d = cur.parent();
+        }
+        for triple in &triples {
             for profile in ["release", "debug"] {
-                candidates.push(target_dir.join(&target_triple).join(profile).join(exe_name));
+                candidates.push(target_dir.join(triple).join(profile).join(exe_name));
             }
         }
         // Fall back to the default target/<profile> layout.
