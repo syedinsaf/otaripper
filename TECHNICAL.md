@@ -5,6 +5,9 @@ This document provides detailed technical information about **otaripper’s** ar
 > **v3.8.0 Note:**
 > This release adds first-class Google factory image ZIP support: nested `image-*.zip` archives and bare inner archives, with auto-detection when an outer ZIP lacks `payload.bin`, parallel `-t` extraction with per-worker archive readers, tail-scan detection, in-place `STORED` Range-request reads for remote URLs, and full `-l`/`-p`/`--print-hash`/`--sanity`/`--stats` support. It hardens extraction paths against traversal, control characters, and resource-fork entries, enforces the `1-256` thread bound on the factory path, and refreshes `reqwest` to 0.13 (aws-lc-rs TLS, platform certificate store) and `clap` to 4.6.10. The 9 end-to-end regression tests moved to `tests/` using cargo's `CARGO_BIN_EXE_otaripper`.
 
+> **Unreleased Note:**
+> The `arb` subcommand now detects hash-table v8 metadata (OnePlus 16 and newer firmware), scans up to 64 embedded ELF64 images per partition, and reports the maximum ARB index across all present signed bootloader partitions (`xbl_config`, `tz`, `xbl`, `abl`, `uefi`, `hyp`, `keymaster`, `xbl_ramdump`). The OEM metadata offset is version-aware (v8+ uses +52 bytes, legacy +36), the classic-offset fallback is restricted to v7 and earlier, and records with `major == 0` are rejected to prevent all-zero padding from being reported as valid metadata.
+
 > **v3.7.0 Note:**
 > This release introduces pipelined incremental SHA-256 verification across monotonic extents, thread-local `zstd::bulk::Decompressor` reuse, weight-based Rayon op batching, per-phase `--stats` instrumentation (`open`, `fetch+hash`, `decomp+write`, `final-hash`), unrolled SSE4.1/AVX SIMD paths with size-gated non-temporal stores (1 MiB threshold, 64 MiB partition floor), native Windows 11 ARM64 (`aarch64-pc-windows-msvc` with `+crt-static` and `windows-11-arm` CI) + multi-arch Winget support, 1-RTT `CachingHttpReader` ZIP streaming with sliding miss caching, raw `payload.bin` (`CrAU`) ARB inspection with 32 KiB bounded ELF segment reads (`HASH_READ_LIMIT`), `jiff 1.1.0` timestamping (replacing `chrono`), `--local`/`--lite` `build.sh` enhancements, and automated AUR/multi-platform `--locked` CI workflows.
 
@@ -346,14 +349,25 @@ To parse the Secure Boot hash table header safely, the engine scans the program 
   This allows both SHA-256 (32) and SHA-384 (48) tables to pass validation, and future-proofs the CLI for potential SHA-512 (64) bootloaders.
 
 ### 4. OEM Metadata Retrieval
-Once the `HASH` header is located, the parser computes the offset for the OEM metadata block:
-$$\text{Offset}_{\text{OEM}} = \text{Offset}_{\text{HASH}} + 36 + \text{common\_sz} + \text{qti\_sz}$$
+Once the `HASH` header is located, the parser computes the offset for the OEM metadata block based on the hash-table version:
+* **v8+ headers** (OnePlus 16 and newer): The v8 header adds a 16-byte field, so the OEM metadata starts at **+52 bytes** from the version field.
+* **v7 and older headers**: The OEM metadata starts at **+36 bytes** from the version field.
+
+The classic offset (`HASH_HDR_SIZE + common_sz + qti_sz`) is only tried as a fallback for v7 and earlier. For v8+, the version-aware offset is the sole path, preventing false positives from v9+ layout shifts.
+
 It reads the little-endian fields to retrieve the target:
 * `Major Version`
 * `Minor Version`
 * `ARB Index (Anti-Rollback Level)`
 
-### 5. Smart Auto-Detection & Sanitized Export
+Records with `major == 0` are rejected to prevent all-zero padding from being reported as valid metadata.
+
+### 5. Multi-Partition ARB Scanning
+The scanner checks all present signed bootloader partitions (`xbl_config`, `tz`, `xbl`, `abl`, `uefi`, `hyp`, `keymaster`, `xbl_ramdump`) and reports the **maximum** ARB index across all parseable partitions. This prevents a lower ARB on one partition (e.g., `xbl_config` ARB 0) from masking a higher ARB on another (e.g., `tz` ARB 1), which could lead to a false "safe to flash" reading.
+
+Each partition is scanned for up to **64 embedded ELF64 images** (fixing multi-image containers such as OnePlus 13 `xbl`), and the highest parseable ARB is selected.
+
+### 6. Smart Auto-Detection & Sanitized Export
 When writing JSON outputs, the engine pre-processes inputs to ensure strict filesystem safety:
 * **Firmware Auto-Detection**: Automatically parses `META-INF/com/android/metadata` or `version_info.txt` JSON structures to extract both the `device_model` (e.g. `product_name` / `product_model`) and `update_label` (`version_name`) simultaneously, deduplicating redundant device-model prefixes when naming the output JSON file (e.g., `PJZ110_16.0.5.701(CN01)_260303_ARB(1).json`).
 * **CDN URL Expiry Cleansing**: Strips protocol schemes and complex query string parameters (which contain illegal Windows filesystem characters like `?`, `&`, or `=`) before generating the output filename.

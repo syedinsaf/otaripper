@@ -4,10 +4,15 @@
 
 ### Robust Multi-Partition Qualcomm ARB Detection
 
-* **Hash-table v8 & legacy layouts:** Parses the 56-byte v8 hash-table header (OnePlus 16 and newer firmware) while preserving classic v7-and-older metadata offsets and adding an aligned fallback scan.
+* **Hash-table v8 & legacy layouts:** Parses the 56-byte v8 hash-table header (OnePlus 16 and newer firmware) while preserving classic v7-and-older metadata offsets. The OEM metadata offset is version-aware: v8+ uses +52 bytes from the version field, legacy uses +36.
 * **Embedded ELF64 images:** Scans up to 64 embedded ELF64 images per partition, fixing multi-image containers such as OnePlus 13 `xbl`.
 * **Maximum ARB across signed bootloader partitions:** Extracts and checks all present candidates (`xbl_config`, `tz`, `xbl`, `abl`, `uefi`, `hyp`, `keymaster`, `xbl_ramdump`) from bootloader images, OTA ZIPs, raw `payload.bin`, EDL/factory ZIPs, directories, and HTTP URLs; reports the highest index and per-partition breakdown.
+* **False-positive hardening:** Removed the aligned fallback scan that could match random data on multi-segment images. The classic offset fallback is only tried for v7 and earlier headers, and records with `major == 0` are rejected so all-zero padding is never reported as valid metadata.
 * **Original ARB implementation credit:** The original otaripper ARB scanner was implemented by **Syed Insaf**; these enhancements build on that foundation. Detection behavior was informed by **Bartixxx32**'s OnePlus-antirollchecker and **Jonas Salo (koaaN)**'s arbextract.
+
+### Credits
+
+Special thanks to **Jean Rivera** for the multi-partition ARB scanning implementation (#77) and extensive validation feedback.
 
 ---
 
