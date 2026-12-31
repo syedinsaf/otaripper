@@ -830,7 +830,11 @@ pub(crate) fn try_open_remote(
 
 /// Resolve the user's `-p` selection against the available images.
 /// Accepts `boot` or `boot.img`. Empty selection means "all".
-fn select_images(images: &[ImageEntry], requested: &[String]) -> Result<Vec<ImageEntry>> {
+fn select_images(
+    images: &[ImageEntry],
+    requested: &[String],
+    ignore_missing: bool,
+) -> Result<Vec<ImageEntry>> {
     if requested.is_empty() {
         return Ok(images.to_vec());
     }
@@ -841,16 +845,23 @@ fn select_images(images: &[ImageEntry], requested: &[String]) -> Result<Vec<Imag
             !normalized.is_empty(),
             "empty partition name in -p selection"
         );
-        let found = images
-            .iter()
-            .find(|img| {
-                strip_img_suffix(&img.name).eq_ignore_ascii_case(strip_img_suffix(normalized))
-            })
-            .with_context(|| format!("image \"{req}\" not found in factory archive"))?;
+        let Some(found) = images.iter().find(|img| {
+            strip_img_suffix(&img.name).eq_ignore_ascii_case(strip_img_suffix(normalized))
+        }) else {
+            if ignore_missing {
+                continue;
+            }
+            bail!("image \"{req}\" not found in factory archive");
+        };
         if !selected.iter().any(|s: &ImageEntry| s.index == found.index) {
             selected.push(found.clone());
         }
     }
+    ensure!(
+        !selected.is_empty(),
+        "none of the requested images were found in factory archive: {}",
+        requested.join(", ")
+    );
     Ok(selected)
 }
 
@@ -886,7 +897,7 @@ pub(super) fn run(extractor: &Extractor<'_>, input: FactoryInput) -> Result<()> 
         return Ok(());
     }
 
-    let selected = select_images(&images, &cmd.partitions)?;
+    let selected = select_images(&images, &cmd.partitions, cmd.ignore_missing_partitions)?;
     let (out_dir, created_new_dir) = extractor.create_partition_dir(None)?;
 
     // Validate output names once up front; workers reuse them.
@@ -1249,15 +1260,15 @@ mod tests {
                 index: 1,
             },
         ];
-        let sel = select_images(&images, &["boot".to_string()]).unwrap();
+        let sel = select_images(&images, &["boot".to_string()], false).unwrap();
         assert_eq!(sel.len(), 1);
         assert_eq!(sel[0].name, "boot.img");
 
-        let sel = select_images(&images, &["boot.img".to_string()]).unwrap();
+        let sel = select_images(&images, &["boot.img".to_string()], false).unwrap();
         assert_eq!(sel.len(), 1);
         assert_eq!(sel[0].name, "boot.img");
 
-        let sel = select_images(&images, &[]).unwrap();
+        let sel = select_images(&images, &[], false).unwrap();
         assert_eq!(sel.len(), 2);
     }
 
@@ -1268,7 +1279,7 @@ mod tests {
             size: 0,
             index: 0,
         }];
-        assert!(select_images(&images, &["nonexistent".to_string()]).is_err());
+        assert!(select_images(&images, &["nonexistent".to_string()], false).is_err());
     }
 
     #[test]
@@ -1295,11 +1306,11 @@ mod tests {
             },
         ];
         // "boot" must match boot.img, not the double-suffixed entry.
-        let sel = select_images(&images, &["boot".to_string()]).unwrap();
+        let sel = select_images(&images, &["boot".to_string()], false).unwrap();
         assert_eq!(sel.len(), 1);
         assert_eq!(sel[0].name, "boot.img");
         // "boot.img.img" must match the double-suffixed entry exactly.
-        let sel = select_images(&images, &["boot.img.img".to_string()]).unwrap();
+        let sel = select_images(&images, &["boot.img.img".to_string()], false).unwrap();
         assert_eq!(sel.len(), 1);
         assert_eq!(sel[0].name, "boot.img.img");
     }
