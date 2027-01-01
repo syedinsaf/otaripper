@@ -13,7 +13,7 @@ Extract partitions from Android OTA files with cryptographic verification, stron
 [![GitHub release](https://img.shields.io/github/v/release/syedinsaf/otaripper?style=for-the-badge&logo=github&logoColor=white&color=rust)](https://github.com/syedinsaf/otaripper/releases)
 [![Downloads](https://img.shields.io/github/downloads/syedinsaf/otaripper/total?style=for-the-badge&logo=github&logoColor=white&color=rust)](https://github.com/syedinsaf/otaripper/releases)
 [![License](https://img.shields.io/github/license/syedinsaf/otaripper?style=for-the-badge&logo=github&logoColor=white&color=rust)](LICENSE)
-[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/otaripper/)
+[![Listed on Rustyard](https://img.shields.io/badge/listed%20on-Rustyard-%23fd5501?style=for-the-badge)](https://rustyard.store/apps/otaripper/)
 
 
 [Download](https://github.com/syedinsaf/otaripper/releases) •
