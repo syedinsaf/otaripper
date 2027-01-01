@@ -20,6 +20,7 @@ use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use ring::digest::{Context as DigestContext, SHA256};
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,13 @@ use super::simd::{CpuSimd, is_all_zero_with_simd};
 
 /// Read/write buffer size for streaming images.
 const STREAM_BUFFER: usize = 1024 * 1024;
+
+thread_local! {
+    /// 1 MiB stream buffer reused across images by `extract_one`, so neither
+    /// the sequential loop nor rayon workers re-allocate (and re-zero) a fresh
+    /// buffer per image.
+    static STREAM_BUFFER_TL: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Total extracted bytes below which parallel extraction is not worth the
 /// rayon pool startup cost. Measured: 3 small images (13 MiB) extract faster
@@ -423,7 +431,9 @@ fn open_nested(source: &NestedSource) -> Result<ZipArchive<BoxedReader>> {
             let f = file
                 .reopen()
                 .context("failed to reopen nested factory ZIP temp file")?;
-            Ok(ZipArchive::new(Box::new(BufReader::new(f)) as BoxedReader)?)
+            Ok(ZipArchive::new(
+                Box::new(BufReader::with_capacity(256 * 1024, f)) as BoxedReader,
+            )?)
         }
         #[cfg(feature = "remote")]
         NestedSource::RemoteWholeFile { url, client, size } => {
@@ -1138,11 +1148,14 @@ fn extract_one(
 
     let mut written = 0u64;
     let mut all_zero = true;
-    // Reuse a per-thread buffer across images instead of allocating one per
-    // image (Jean's sequential loop does the same with a single run-wide
-    // buffer). The borrow ends when the loop exits.
-    {
-        let mut buf = vec![0u8; STREAM_BUFFER];
+    // Reuse the per-thread 1 MiB stream buffer across images instead of
+    // allocating and zero-filling a fresh one per image. The borrow ends
+    // when `extract_one` returns.
+    STREAM_BUFFER_TL.with(|cell| -> Result<()> {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < STREAM_BUFFER {
+            buf.resize(STREAM_BUFFER, 0);
+        }
         loop {
             if ctx.cancelled.load(Ordering::Acquire) {
                 pb.finish_and_clear();
@@ -1150,7 +1163,7 @@ fn extract_one(
             }
             let n = entry
                 .read(&mut buf)
-                .with_context(|| format!("failed to read image \"{}\"", image.name))?;
+                .with_context(|| format!("failed to read image {}", image.name))?;
             if n == 0 {
                 break;
             }
@@ -1167,7 +1180,8 @@ fn extract_one(
             written += n as u64;
             pb.inc(n as u64);
         }
-    }
+        Ok(())
+    })?;
     writer.flush()?;
     drop(writer);
     pb.finish_and_clear();
